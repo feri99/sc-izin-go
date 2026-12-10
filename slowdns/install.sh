@@ -3,15 +3,16 @@
 # SATU script untuk keduanya.
 #
 # Gabungan dari dua installer lama (2026-12-10):
-#   - install-slowdns-dnstt.sh (DNSTT standalone, KLMPK)
+#   - install-slowdns-dnstt.sh (DNSTT standalone)
 #   - install.sh vendor HC (sudah di-patch loopback)
 # Alasan digabung: kalau mau ganti modul SlowDNS tinggal ganti isi folder
 # modules/, tidak usah ubah installer.
 #
 # Layout di repo (sc-izin-go, folder slowdns/):
 #   install.sh                  <- script ini
-#   modules/1ftunnel/dnstt-server-linux-amd64.gz
-#   modules/1ftunnel/dnstt-server-linux-arm64.gz
+#   modules/1ftunnel/dnstt-server-linux-amd64 (binary mentah, tanpa kompresi)
+#   modules/1ftunnel/dnstt-server-linux-arm64 (binary mentah, tanpa kompresi)
+#   modules/1ftunnel/SHA256SUMS, PANDUAN.md, NOTICE.txt
 #   modules/hc/slowdns          <- binary HC (hanya amd64)
 #
 # Jalur stabil di VPS sesudah install: /root/slowdns/install.sh
@@ -20,7 +21,7 @@
 # install ulang = jalankan installer Go lagi (atau script ini dari staging
 # yang berisi modules/). Service/menu TIDAK memanggil script ini langsung:
 # ganti NS domain cukup tulis /etc/xray/dns lalu restart service
-# sc-klmpk-slowdns (wrapper slowdns-run baca NS saat start).
+# fst-slowdns (wrapper slowdns-run baca NS saat start).
 #
 # Pakai:
 #   SLOWDNS_NS_DOMAIN=1ft.domain.com SLOWDNS_HC_DOMAIN=hc.domain.com bash install.sh install
@@ -55,15 +56,15 @@ HC_ENV="${HC_DIR}/slowdns.env"
 HC_KEY="${HC_DIR}/server.key"
 
 # --- DNSTT (dari install-slowdns-dnstt.sh, tidak berubah kecuali MOD_DIR) ---
-BIN_DIR="/usr/local/lib/sc-klmpk"
+BIN_DIR="/usr/local/lib/fst-slowdns"
 BIN="${BIN_DIR}/dnstt-server"
 RULES="${BIN_DIR}/sc-slowdns-apply"
-KEY_DIR="/etc/sc-klmpk/slowdns"
-UNIT_FILE="/etc/systemd/system/sc-klmpk-slowdns.service"
-STATE_FILE="/var/lib/sc-klmpk/slowdns.state"
-SVC="sc-klmpk-slowdns.service"
-USR="sc-klmpk-slowdns"
-CHAIN="SCKLMPK_SLOWDNS"
+KEY_DIR="/etc/fst-slowdns/slowdns"
+UNIT_FILE="/etc/systemd/system/fst-slowdns.service"
+STATE_FILE="/var/lib/fst-slowdns/slowdns.state"
+SVC="fst-slowdns.service"
+USR="fst-slowdns"
+CHAIN="FST_SLOWDNS"
 PUBLIC_PORT="53"
 
 LISTEN="${SLOWDNS_LISTEN_PORT:-5300}"
@@ -133,11 +134,11 @@ rules_remove() {
   iptables -t nat -X "${CHAIN}" 2>/dev/null || true
 }
 
-# ── unit systemd (pola sama dengan unit di installer Klmpk) ─────────────────
+# ── unit systemd ─────────────────────────────────────────────────────────
 unit_content() {
   cat <<UNIT
 [Unit]
-Description=Standalone SlowDNS KLMPK (dnstt-server)
+Description=Standalone SlowDNS FST (dnstt-server)
 After=network-online.target
 Wants=network-online.target
 
@@ -192,10 +193,12 @@ cmd_install_dnstt() {
   need_root
   [ -n "${NS}" ] || die "isi SLOWDNS_NS_DOMAIN, contoh: SLOWDNS_NS_DOMAIN=tunnel.domain.com bash $0 install"
   arch="$(arch_name)"
-  gz="${MOD_DIR}/dnstt-server-linux-${arch}.gz"
-  [ -r "${gz}" ] || die "module ${gz} tidak ada (modul DNSTT tidak ikut terunduh)"
+  mod="${MOD_DIR}/dnstt-server-linux-${arch}"
+  [ -r "${mod}" ] || die "module ${mod} tidak ada (modul DNSTT tidak ikut terunduh)"
   mkdir -p "${BIN_DIR}"
-  gzip -dc "${gz}" > "${BIN}.tmp" && chmod 755 "${BIN}.tmp" && mv -f "${BIN}.tmp" "${BIN}"
+  # Modul MENTAH (tanpa kompresi): salin langsung, tmp+mv (bukan cp langsung)
+  # supaya reinstall tidak gagal ETXTBSY saat binary sedang jalan.
+  cp "${mod}" "${BIN}.tmp" && chmod 755 "${BIN}.tmp" && mv -f "${BIN}.tmp" "${BIN}"
   "${BIN}" -gen-key -privkey-file "/tmp/.sdns-test.$$" -pubkey-file "/tmp/.sdnsp-test.$$" >/dev/null 2>&1 \
     && rm -f "/tmp/.sdns-test.$$" "/tmp/.sdnsp-test.$$" || die "binary tidak bisa dijalankan"
   say "Binary dnstt-server terpasang: ${BIN}"
@@ -812,6 +815,11 @@ EOF
 # lalu lanjut (panel tetap jalan).
 cmd_install_all() {
 	need_root
+	# Salinan stabil (dipakai set-ns/set-hc sesudah install). HC juga menyalin
+	# di install_hc — di sini supaya arm64 tanpa HC tetap punya salinannya.
+	# tmp+mv: script sedang dieksekusi, rename atomik, bash tetap baca inode lama.
+	mkdir -p "${HC_DIR}"
+	cp "$0" "${HC_INSTALLER}.tmp" && chmod 755 "${HC_INSTALLER}.tmp" && mv -f "${HC_INSTALLER}.tmp" "${HC_INSTALLER}"
 	dnstt_ok=0; hc_ok=0
 	if ( cmd_install_dnstt ); then dnstt_ok=1; else say "SlowDNS: install DNSTT gagal."; fi
 	if [ -f "${MOD_HC}/slowdns" ]; then
@@ -829,6 +837,7 @@ cmd_install_all() {
 		say "=== SlowDNS selesai (DNSTT: ${NS}, HC tidak dipasang) ==="
 	else
 		say "=== SlowDNS GAGAL (DNSTT + HC tidak terpasang) ==="
+		return 1
 	fi
 }
 
