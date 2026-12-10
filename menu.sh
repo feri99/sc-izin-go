@@ -25,7 +25,7 @@ wget -q -O addvmess "https://raw.githubusercontent.com/feri99/sc-izin-go/main/bi
 wget -q -O autokill "https://raw.githubusercontent.com/feri99/sc-izin-go/main/bin/$FST_ARCH/autokill"
 wget -q -O autofix "https://raw.githubusercontent.com/feri99/sc-izin-go/main/bin/$FST_ARCH/autofix"
 wget -q -O backuprestore "https://raw.githubusercontent.com/feri99/sc-izin-go/main/bin/$FST_ARCH/backuprestore"
-wget -q -O backuprestore.js "https://raw.githubusercontent.com/feri99/sc-izin/main/project/backuprestore.js"
+wget -q -O backuprestore.js "https://raw.githubusercontent.com/feri99/sc-izin-go/main/helpers/backuprestore.js"
 
 wget -q -O checkshadowsocks "https://raw.githubusercontent.com/feri99/sc-izin-go/main/bin/$FST_ARCH/checkshadowsocks"
 wget -q -O checkssh "https://raw.githubusercontent.com/feri99/sc-izin-go/main/bin/$FST_ARCH/checkssh"
