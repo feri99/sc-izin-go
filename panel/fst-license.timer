@@ -1,0 +1,11 @@
+[Unit]
+Description=Jalankan pemeriksa lisensi FST berkala
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=6h
+OnCalendar=*-*-* 00:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
