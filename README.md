@@ -5,6 +5,7 @@ Binary Go untuk FST Panel edisi lisensi.
 - bin/amd64, bin/arm64: binary menu, add/trial, check/del, renew, fst-license, fst-ipcheck, fst-update
 - installer: installer native Go
 - menu.sh, installgo.sh, installgo-upcloud.sh, domain-api
+- panel, config, helpers, fodder, slowdns: panel web, config nginx/xray/haproxy, helper, aset installer, modul slowdns
 
 Install:
 
