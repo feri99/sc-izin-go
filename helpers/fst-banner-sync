@@ -1,0 +1,220 @@
+#!/bin/bash
+# fst-banner-sync (root): jaga file info per user + shell banner tetap
+# sinkron dengan /etc/ssh/.ssh.db, siapa pun yang mengubahnya (menu Go,
+# panel fst-api.py, cron expired). Dipanggil fst-banner.path begitu db
+# berubah, plus timer sebagai pengaman. Idempoten dan murah.
+set -u
+DB=/etc/ssh/.ssh.db
+INFO=/etc/ssh/info
+BANNER=/etc/ssh/banner
+MATCH=/etc/ssh/sshd_config.d/90-fst-banner.conf
+SHELL_BANNER=/usr/local/bin/fst-banner
+exec 9>/run/fst-banner-sync.lock
+flock -n 9 || exit 0
+
+mkdir -p "$INFO" "$BANNER"
+chown root:root "$INFO"; chmod 711 "$INFO"
+chown root:root "$BANNER"; chmod 700 "$BANNER"
+# .ssh.db boleh belum ada (VPS baru yang akun pertamanya trial):
+# trial tetap harus dapat banner, jadi jangan berhenti di sini.
+if [ -f "$DB" ]; then
+  # Hanya betulkan izin DB bila memang salah. chmod/chown tanpa syarat
+  # mengubah ctime dan memicu fst-banner.path sendiri berulang sampai
+  # systemd menyerah (start-limit-hit, terbukti di sg 2026-12-19).
+  if [ "$(stat -c '%u:%g:%a' "$DB" 2>/dev/null)" != "0:0:600" ]; then
+    chown root:root "$DB"; chmod 600 "$DB"
+  fi
+fi
+
+# Shell akun lama tidak diubah diam-diam. Jalan pertama mencatat akun
+# yang sudah ada; akun di daftar itu tetap /bin/false dan tetap dapat
+# banner Match User OpenSSH, yang memang tidak butuh shell. Akun yang
+# lahir sesudahnya baru dipindahkan ke wrapper. Pemilik VPS yang mau
+# memigrasi akun lama juga tinggal membuat penanda migrasi sekali:
+#   touch /etc/ssh/.fst-banner-migrasi-semua
+# sesudah membackup /etc/passwd; rollback-nya usermod -s /bin/false.
+BASELINE=/etc/ssh/.fst-banner-akun-lama
+if [ ! -f "$BASELINE" ]; then
+  tmp="$(mktemp /etc/ssh/.tmp.XXXXXX)"
+  if [ -f "$DB" ]; then awk '$1=="###"{print $2}' "$DB" | sort -u > "$tmp"; else : > "$tmp"; fi
+  chmod 600 "$tmp"; mv -f "$tmp" "$BASELINE"
+fi
+migrasi_semua=0
+[ -f /etc/ssh/.fst-banner-migrasi-semua ] && migrasi_semua=1
+
+aktif=" "
+
+# proses_akun <user> <exp> <db|trial> <baris passwd>
+# Satu jalur buat akun database dan trial, supaya info, banner, dan
+# .hushlogin mereka tidak pernah beda bentuk.
+proses_akun() {
+  local user="$1" exp="$2" jenis="$3" baris="$4"
+  local uid home shell ip q u terkunci isi isi_b tmp
+  uid="$(echo "$baris" | cut -d: -f3)"
+  home="$(echo "$baris" | cut -d: -f6)"
+  shell="$(echo "$baris" | cut -d: -f7)"
+  aktif="$aktif$user "
+
+  ip=""
+  if [ -f "/etc/ssh/$user" ]; then
+    chown root:root "/etc/ssh/$user"; chmod 600 "/etc/ssh/$user"
+    ip="$(tr -d ' \t\r\n' < "/etc/ssh/$user")"
+    case "$ip" in ''|*[!0-9]*) ip="" ;; esac
+  fi
+
+  q=""; u=""
+  [ -f "/etc/ssh/quota/$user" ] && q="$(tr -d ' \t\r\n' < "/etc/ssh/quota/$user")"
+  [ -f "/etc/ssh/quota/usage/$user" ] && u="$(tr -d ' \t\r\n' < "/etc/ssh/quota/usage/$user")"
+  case "$q" in ''|*[!0-9]*) q="" ;; esac
+  case "$u" in ''|*[!0-9]*) u="" ;; esac
+  terkunci=""
+  [ -f "/etc/ssh/quota/locked/$user" ] && terkunci=1
+  isi="exp=$exp
+ip=$ip
+quota=$q
+usage=$u
+locked=$terkunci
+"
+  if [ ! -f "$INFO/$user" ] || [ "$(cat "$INFO/$user" 2>/dev/null)" != "${isi%$'\n'}" ]; then
+    tmp="$(mktemp "$INFO/.tmp.XXXXXX")"
+    printf '%s' "$isi" > "$tmp"
+    chown "$user:$(id -gn "$user")" "$tmp"; chmod 600 "$tmp"
+    mv -f "$tmp" "$INFO/$user"
+  else
+    chown "$user:$(id -gn "$user")" "$INFO/$user"; chmod 600 "$INFO/$user"
+  fi
+
+  # Banner OpenSSH per user (Match User): ini yang kelihatan di log
+  # klien HP sebagai server message, bahkan kalau kliennya cuma
+  # terusan port tanpa minta sesi. Salam lama + info akun.
+  isi_b="$(USER="$user" FST_BANNER_RENDER=1 /usr/local/bin/fst-banner; cat /etc/banner.txt 2>/dev/null)"
+  if [ ! -f "$BANNER/$user" ] || [ "$(cat "$BANNER/$user")" != "$isi_b" ]; then
+    tmp="$(mktemp "$BANNER/.tmp.XXXXXX")"
+    printf '%s\n' "$isi_b" > "$tmp"; chmod 600 "$tmp"; mv -f "$tmp" "$BANNER/$user"
+  fi
+
+  # Akun tunnel baru lahir dengan /bin/false (menu Go / panel lama);
+  # pindahkan ke wrapper, kecuali akun lama dari baseline yang belum
+  # diizinkan dimigrasi pemiliknya. Shell lain tidak disentuh, dan
+  # wrapper wajib ada + bisa dieksekusi dulu.
+  if [ "$jenis" = db ] && [ "$shell" = "/bin/false" ] && [ -x "$SHELL_BANNER" ]; then
+    if [ "$migrasi_semua" = 1 ] || ! grep -qx "$user" "$BASELINE"; then
+      usermod -s "$SHELL_BANNER" "$user" 2>/dev/null
+    fi
+  fi
+
+  # Matikan MOTD Ubuntu buat akun ini saja.
+  case "$home" in /home/*)
+    if [ ! -e "$home/.hushlogin" ]; then
+      mkdir -p "$home"
+      chown "$user:$(id -gn "$user")" "$home"; chmod 700 "$home"
+      install -m 600 -o "$user" -g "$(id -gn "$user")" /dev/null "$home/.hushlogin"
+    fi ;;
+  esac
+}
+
+if [ -f "$DB" ]; then
+  while read -r tanda user exp; do
+    [ "$tanda" = "###" ] || continue
+    case "$user" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+    case "$aktif" in *" $user "*) continue ;; esac
+    baris="$(getent passwd "$user")" || continue
+    uid="$(echo "$baris" | cut -d: -f3)"
+    [ "$uid" -ge 1000 ] 2>/dev/null || continue
+    proses_akun "$user" "$exp" db "$baris"
+  done < "$DB"
+fi
+
+# Trial SSH dari menu sengaja tidak masuk .ssh.db (bukan akun
+# pelanggan, dan cron expired menilai tanggal saja sehingga trial
+# lewat tengah malam bisa terhapus lebih awal). Timer sync dulu
+# menghapus file info-nya dalam sepuluh detik karena namanya tidak
+# ada di db. Trial hidup dikenali persis: tidak di db, masih ada di
+# passwd, shell-nya wrapper banner, dan punya file info. Tanggal
+# expired cuma ada di file info itu, jadi tanggalnya dipertahankan
+# dan sisanya (IP, kuota, pemakaian, kunci) disegarkan dari disk
+# seperti akun biasa. Begitu timer trial menghapus akunnya dari
+# passwd, namanya tidak lagi aktif dan pembersihan di bawah yang
+# membuang info + banner-nya.
+for f in "$INFO"/*; do
+  [ -f "$f" ] || continue
+  user="$(basename "$f")"
+  case "$user" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+  case "$aktif" in *" $user "*) continue ;; esac
+  baris="$(getent passwd "$user")" || continue
+  uid="$(echo "$baris" | cut -d: -f3)"
+  shell="$(echo "$baris" | cut -d: -f7)"
+  [ "$uid" -ge 1000 ] 2>/dev/null || continue
+  [ "$shell" = "$SHELL_BANNER" ] || continue
+  exp="$(sed -n 's/^exp=//p' "$f" 2>/dev/null | head -n 1)"
+  # Tanggal saja; isi lain di file milik user itu tidak dipercaya.
+  case "$exp" in ''|*[!0-9:\ -]*) exp="" ;; esac
+  proses_akun "$user" "$exp" trial "$baris"
+done
+
+# Bersihkan file info akun yang sudah tidak aktif (tidak di db dan
+# bukan trial hidup, termasuk trial yang akunnya sudah dihapus).
+for f in "$INFO"/*; do
+  [ -e "$f" ] || continue
+  n="$(basename "$f")"
+  case "$aktif" in *" $n "*) : ;; *) rm -f "$f" ;; esac
+done
+
+# Bersihkan file batas IP peninggalan: file kecil berisi angka saja di
+# /etc/ssh yang namanya bukan file sistem dan akunnya sudah tidak aktif.
+for f in /etc/ssh/*; do
+  [ -f "$f" ] || continue
+  n="$(basename "$f")"
+  case "$n" in moduli|ssh_config|sshd_config|sshd_config.*|ssh_host_*|ssh_import_id|.ssh.db) continue ;; esac
+  case "$aktif" in *" $n "*) continue ;; esac
+  # Jangan hapus file akun yang barusan dibuat: addssh menulis file
+  # ini SEBELUM baris database-nya, jadi ada jendela kecil di mana
+  # akun sah kelihatan seperti peninggalan. Hanya file berumur lebih
+  # dari sehari yang akunnya memang sudah tidak ada di passwd.
+  getent passwd "$n" >/dev/null && continue
+  [ -n "$(find "$f" -mtime +0 -print 2>/dev/null)" ] || continue
+  isi="$(tr -d ' \t\r\n' < "$f" 2>/dev/null)"
+  case "$isi" in ''|*[!0-9]*) : ;; *) [ "${#isi}" -le 6 ] && rm -f "$f" ;; esac
+done
+for f in "$BANNER"/*; do
+  [ -e "$f" ] || continue
+  n="$(basename "$f")"
+  case "$aktif" in *" $n "*) : ;; *) rm -f "$f" ;; esac
+done
+
+# Rumah kosong bekas akun terhapus (cuma .hushlogin bikinan kita).
+for d in /home/*; do
+  [ -d "$d" ] || continue
+  n="$(basename "$d")"
+  case "$aktif" in *" $n "*) continue ;; esac
+  getent passwd "$n" >/dev/null && continue
+  sisa="$(ls -A "$d" 2>/dev/null | grep -vE '^\.(hushlogin|cache)$')"
+  [ -z "$sisa" ] && rm -rf "$d"
+done
+
+# Match User per akun. Include ada di baris pertama sshd_config, jadi
+# file ini wajib ditutup Match all supaya sisa config tidak ikut
+# bersyarat. sshd cuma di-reload kalau daftar usernya berubah.
+baru="$(mktemp /run/.fst-match.XXXXXX)"
+{
+  echo "# Dibuat fst-banner-sync, jangan diedit tangan"
+  for u in $aktif; do
+    printf 'Match User %s\n    Banner %s/%s\n' "$u" "$BANNER" "$u"
+  done
+  echo "Match all"
+} > "$baru"
+if [ ! -f "$MATCH" ] || ! cmp -s "$baru" "$MATCH"; then
+  lama=""
+  [ -f "$MATCH" ] && lama="$(mktemp /run/.fst-match-lama.XXXXXX)" && cp -a "$MATCH" "$lama"
+  install -m 600 "$baru" "$MATCH"
+  if sshd -t 2>/dev/null; then
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
+  else
+    # Config jelek jangan sampai mematikan SSH: kembalikan.
+    if [ -n "$lama" ]; then install -m 600 "$lama" "$MATCH"; else rm -f "$MATCH"; fi
+    logger -t fst-banner "config Match ditolak sshd -t, dikembalikan"
+  fi
+  [ -n "$lama" ] && rm -f "$lama"
+fi
+rm -f "$baru"
+exit 0

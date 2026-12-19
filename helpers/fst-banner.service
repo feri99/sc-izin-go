@@ -1,0 +1,7 @@
+[Unit]
+StartLimitIntervalSec=0
+Description=Sinkron info banner SSH FST
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/fst-banner-sync

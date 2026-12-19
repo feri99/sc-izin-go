@@ -1,0 +1,72 @@
+#!/bin/bash
+# fst-banner: shell akun SSH FST. Mencetak info akun sekali pas klien
+# minta sesi, lalu keluar. Terusan port jalan di channel lain, jadi
+# tunnel tetap hidup dan user tidak dapat shell: argumen apa pun
+# (-c perintah, scp, sftp) diabaikan.
+# Data dibaca cuma dari file milik user itu sendiri (/etc/ssh/info/<user>,
+# 600), yang ditulis fst-banner-sync sebagai root.
+U="${USER:-$(id -un 2>/dev/null)}"
+[ -n "${FST_BANNER_RENDER:-}" ] || logger -t fst-banner "sesi user=$U args=$* tty=$(tty 2>/dev/null)" 2>/dev/null
+case "$U" in ''|*[!A-Za-z0-9._-]*) exit 0 ;; esac
+
+exp=""; ip=""; quota=""; usage=""; locked=""
+F="/etc/ssh/info/$U"
+if [ -r "$F" ]; then
+  while IFS='=' read -r k v; do
+    case "$k" in exp) exp="$v" ;; ip) ip="$v" ;; quota) quota="$v" ;; usage) usage="$v" ;; locked) locked="$v" ;; esac
+  done < "$F"
+fi
+[ -z "$ip" ] && ip="Tanpa batas"
+
+masa="Tidak tercatat"; sisa="-"; warna_sisa="#FFD166"
+if [ -n "$exp" ]; then
+  ts="$(date -d "$exp" +%s 2>/dev/null)"
+  if [ -n "$ts" ]; then
+    masa="$(LC_TIME=id_ID.UTF-8 date -d "@$ts" '+%d %B %Y • %H:%M' 2>/dev/null)"
+    case "$masa" in *[A-Za-z]*" "*) : ;; esac
+    # Kalau locale Indonesia tidak ada, nama bulan Inggris; terjemahkan.
+    masa="$(echo "$masa" | sed 's/January/Januari/;s/February/Februari/;s/March/Maret/;s/April/April/;s/May/Mei/;s/June/Juni/;s/July/Juli/;s/August/Agustus/;s/September/September/;s/October/Oktober/;s/November/November/;s/December/Desember/')"
+    d=$((ts - $(date +%s)))
+    if [ "$d" -le 0 ]; then sisa="Sudah kedaluwarsa"; warna_sisa="#FF5E7A"
+    elif [ "$d" -lt 3600 ]; then sisa="$((d/60)) menit lagi"; warna_sisa="#FF5E7A"
+    elif [ "$d" -lt 86400 ]; then sisa="$((d/3600)) jam $(((d%3600)/60)) menit lagi"; warna_sisa="#FFD166"
+    elif [ "$d" -lt 259200 ]; then sisa="$((d/86400)) hari lagi"; warna_sisa="#FFD166"
+    else sisa="$((d/86400)) hari lagi"; warna_sisa="#5EE08A"; fi
+  else masa="$exp"; fi
+fi
+
+# Sisa kuota beneran buat akun yang punya batas (downlink, persis Xray).
+kuota_txt="Tanpa batas"; warna_kuota="#5EE08A"
+fmt() {
+  awk -v n="$1" 'BEGIN{ if(n>=1073741824) printf "%.2f GB", n/1073741824;
+    else if(n>=1048576) printf "%.2f MB", n/1048576;
+    else if(n>=1024) printf "%.0f KB", n/1024; else printf "%d B", n }'
+}
+case "$quota" in ''|*[!0-9]*) quota="" ;; esac
+case "$usage" in ''|*[!0-9]*) usage=0 ;; esac
+if [ -n "$quota" ] && [ "$quota" -gt 0 ]; then
+  sisa_q=$((quota - usage)); [ "$sisa_q" -lt 0 ] && sisa_q=0
+  kuota_txt="$(fmt "$sisa_q") dari $(fmt "$quota")"
+  if [ "$sisa_q" -le 0 ]; then kuota_txt="Habis"; warna_kuota="#FF5E7A"
+  elif [ $((sisa_q * 100 / quota)) -lt 10 ]; then warna_kuota="#FF5E7A"
+  elif [ $((sisa_q * 100 / quota)) -lt 25 ]; then warna_kuota="#FFD166"; fi
+fi
+
+status_txt="Aktif"; warna_status="#5EE08A"
+if [ "$locked" = "1" ]; then
+  status_txt="Kuota habis, akun dikunci"; warna_status="#FF5E7A"; kuota_txt="Habis"; warna_kuota="#FF5E7A"
+fi
+
+cat <<HTML
+<br><b><font color='#10C7E5'>━━━━━━━━━━━━━━━━━━━━━━━━</font></b><br>
+<b><font color='#10C7E5'>✨ [ INFO AKUN ] ✨</font></b><br>
+<font color='#AAAAAA'>Layanan :</font> <b><font color='#E8E8E8'>SSH / OpenVPN</font></b><br>
+<font color='#AAAAAA'>Username :</font> <b><font color='#E8E8E8'>$U</font></b><br>
+<font color='#AAAAAA'>Masa aktif :</font> <b><font color='#E8E8E8'>$masa</font></b><br>
+<font color='#AAAAAA'>Sisa waktu :</font> <b><font color='$warna_sisa'>$sisa</font></b><br>
+<font color='#AAAAAA'>Sisa kuota :</font> <b><font color='$warna_kuota'>$kuota_txt</font></b><br>
+<font color='#AAAAAA'>Status :</font> <b><font color='$warna_status'>$status_txt</font></b><br>
+<font color='#AAAAAA'>Batas IP :</font> <b><font color='#E8E8E8'>$ip</font></b><br>
+<b><font color='#10C7E5'>━━━━━━━━━━━━━━━━━━━━━━━━</font></b><br>
+HTML
+exit 0

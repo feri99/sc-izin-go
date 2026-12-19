@@ -1,0 +1,10 @@
+[Unit]
+Description=Pantau perubahan database akun SSH FST
+
+[Path]
+PathChanged=/etc/ssh/.ssh.db
+PathModified=/etc/ssh/.ssh.db
+Unit=fst-banner.service
+
+[Install]
+WantedBy=multi-user.target

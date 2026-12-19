@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 from bottle import Bottle, request, response, redirect, template
-import subprocess, os, json, uuid, datetime, re, base64, hashlib, time, secrets, hmac, shlex, ipaddress, threading
+import subprocess, os, json, grp, uuid, datetime, re, base64, hashlib, time, secrets, hmac, shlex, ipaddress, threading, fcntl
 from functools import wraps
 from waitress import serve
 app = Bottle()
@@ -204,6 +204,159 @@ def get_domain():
                 for label in labels)):
             return value
         return "localhost"
+
+
+def _banner_sync():
+    """Sinkron file info banner SSH sesudah akun berubah (gagal pun tidak
+    boleh menggagalkan operasi akunnya; timer akan mengejar)."""
+    try:
+        subprocess.run(["/usr/local/bin/fst-banner-sync"], timeout=10,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _ssh_quota_bytes(data):
+    """Batas kuota SSH dari request: quota_bytes persis, atau quota
+    dalam GB (boleh desimal). None = tidak disebut, 0 = tanpa batas."""
+    if data.get("quota_bytes") is not None:
+        try:
+            n = int(data["quota_bytes"])
+        except (TypeError, ValueError):
+            return "invalid"
+        return n if 0 <= n <= 10**15 else "invalid"
+    if data.get("quota") is None or data.get("quota") == "":
+        return None
+    try:
+        gb = float(data["quota"])
+    except (TypeError, ValueError):
+        return "invalid"
+    if not 0 <= gb <= 1_000_000:
+        return "invalid"
+    return int(gb * 1024**3)
+
+
+# Izin file data akun (2026-12-19, ketemu di sg).
+#
+# Folder protokol sekarang 710 root:www-data dan config.json 640,
+# tapi itu cuma menahan akun lokal biasa. Xray jalan sebagai www-data
+# dan memang harus bisa menembus foldernya, jadi file akun yang lahir
+# 644 tetap terbaca www-data begitu namanya ketebak, dan JSON akun
+# isinya UUID. Karena itu izinnya dipasang pas file ditulis, bukan
+# dititipkan ke folder.
+#
+# Umask global bukan jawabannya di panel ini: /var/www/html/*.txt dan
+# file OpenVPN memang disajikan nginx sebagai tautan unduhan, dan
+# umask 077 akan mematikan tautan itu diam-diam. Jadi cuma data akun
+# yang lewat sini.
+def _tulis_rahasia(path, isi):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)  # file lama yang 644 ikut dikunci
+        os.write(fd, isi.encode())
+    finally:
+        os.close(fd)
+
+
+def _tambah_rahasia(path, isi):
+    """Tambah baris database akun. Database yang belum ada lahir 600,
+    yang sudah ada tapi terbuka ikut dikunci."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, isi.encode())
+    finally:
+        os.close(fd)
+
+
+def _config_xray_baru(path):
+    """config.json yang hilang dibuat 640 root:www-data.
+
+    Satu-satunya file akun yang tidak boleh 600: Xray jalan sebagai
+    www-data dan wajib membacanya. Config yang sudah ada tidak
+    disentuh di sini, karena panel menyuntingnya lewat sed -i yang
+    mempertahankan izin dan pemiliknya."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    try:
+        try:
+            os.fchown(fd, 0, grp.getgrnam("www-data").gr_gid)
+        except (KeyError, OSError):
+            os.fchmod(fd, 0o644)  # www-data tidak ada: Xray tetap harus bisa baca
+        os.write(fd, b'{"inbounds": []}')
+    finally:
+        os.close(fd)
+
+
+def _ssh_quota_set(user, limit):
+    """Tulis/hapus batas kuota SSH. Pemakaian yang sudah tertabung
+    tidak direset, persis renew Xray."""
+    os.makedirs("/etc/ssh/quota/usage", exist_ok=True)
+    path = f"/etc/ssh/quota/{user}"
+    if limit and limit > 0:
+        with open(path, "w") as f:
+            f.write(str(int(limit)))
+        os.chmod(path, 0o600)
+    elif os.path.exists(path):
+        os.remove(path)
+
+
+def _ssh_quota_info(user):
+    def _int(path):
+        try:
+            return int(open(path).read().strip())
+        except Exception:
+            return 0
+    limit = _int(f"/etc/ssh/quota/{user}")
+    down = _int(f"/etc/ssh/quota/usage/{user}")
+    up = _int(f"/etc/ssh/quota/usage/{user}.up")
+    terkunci = os.path.exists(f"/etc/ssh/quota/locked/{user}")
+    return {"quota_gb": round(limit / 1024**3, 2) if limit else 0,
+            "quota_bytes": limit, "usage_bytes": up + down,
+            "upload_bytes": up, "download_bytes": down,
+            "quota_locked": terkunci,
+            "status": "Kuota habis, akun dikunci" if terkunci else "Aktif"}
+
+
+def _ssh_quota_unlock(user):
+    """Buka kunci kuota SSH. Penandanya dihapus duluan supaya daemon
+    tidak mengunci ulang di putaran yang sedang jalan, baru password-nya
+    dibuka. True kalau memang ada kuncinya."""
+    try:
+        os.remove(f"/etc/ssh/quota/locked/{user}")
+    except OSError:
+        return False
+    run_cmd(["passwd", "-u", user])
+    return True
+
+
+def _ssh_quota_clean(user):
+    """Bersihkan sisa kuota SSH nama ini (akun baru, akun dihapus)."""
+    for path in (f"/etc/ssh/quota/{user}", f"/etc/ssh/quota/usage/{user}",
+                 f"/etc/ssh/quota/usage/{user}.up", f"/etc/ssh/quota/locked/{user}"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _xray_clean_sisa(proto, user):
+    """Bersihkan sisa akun lama di protokol ini saja sebelum akun baru
+    dibuat. Nama yang sama boleh hidup di layanan lain, jadi folder
+    protokol lain tidak pernah disentuh di sini.
+
+    Daemon quota dan cron expired cuma menghapus baris database dan
+    config, sedangkan limit, IP, JSON, dan tabungan pemakaiannya
+    tertinggal. Tanpa ini nama yang dipakai ulang mewarisi pemakaian
+    pendahulunya dan bisa langsung kena tindak."""
+    d = f"/etc/xray/{proto}"
+    for path in (f"{d}/{user}", f"{d}/{user}IP", f"{d}/{user}-tls.json",
+                 f"{d}/{user}-non.json", f"{d}/{user}-grpc.json",
+                 f"{d}/log-create-{user}.log", f"{d}/usage/{user}",
+                 f"{d}/usage/{user}.up", f"/var/www/html/{proto}-{user}.txt"):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def run_cmd(cmd, input_text=None):
@@ -427,7 +580,8 @@ def list_ssh_users():
                         "expired": exp,
                         "days_left": parse_exp_days_left(exp),
                         "ip_limit": iplim,
-                        "protocol": "ssh"
+                        "protocol": "ssh",
+                        **_ssh_quota_info(user)
                     })
     return users
 
@@ -476,6 +630,191 @@ def list_xray_users(protocol):
                         "protocol": protocol
                     })
     return users
+
+
+# ====================== SUBSCRIPTION XRAY ======================
+_XRAY_API_PORT = {"vmess": 20001, "vless": 20002, "trojan": 20003, "shadowsocks": 20004}
+
+def _xray_links(proto, user, uid, domain):
+    """Link akun Xray (satu sumber buat /api/cek dan subscription)."""
+    if not uid:
+        return {}
+    if proto == "vmess":
+        confs = {}
+        for key, ps, port, net, path, tls in [
+            ("tls", f"{user}-TLS", "443", "ws", f"/whatever/{proto}", "tls"),
+            ("nontls", f"{user}-NonTLS", "80", "ws", f"/whatever/{proto}", "none"),
+            ("grpc", f"{user}-gRPC", "443", "grpc", f"{proto}-grpc", "tls"),
+        ]:
+            c = {"v": "2", "ps": ps, "add": domain, "port": port, "id": uid, "aid": "0",
+                 "net": net, "type": "none", "host": domain, "path": path, "tls": tls}
+            if tls == "tls":
+                c["sni"] = domain
+            confs[key] = "vmess://" + base64.b64encode(
+                json.dumps(c, separators=(",", ":")).encode()).decode()
+        return confs
+    if proto in ("vless", "trojan"):
+        enc = "&encryption=none" if proto == "vless" else ""
+        return {
+            "tls": f"{proto}://{uid}@{domain}:443?path=%2Fwhatever%2F{proto}&security=tls{enc}&host={domain}&type=ws&sni={domain}#{user}",
+            "nontls": f"{proto}://{uid}@{domain}:80?path=%2Fwhatever%2F{proto}&security=none{enc}&host={domain}&type=ws#{user}",
+            "grpc": f"{proto}://{uid}@{domain}:443?mode=gun&security=tls{enc}&type=grpc&serviceName={proto}-grpc&sni={domain}#{user}",
+        }
+    if proto == "shadowsocks":
+        ss = base64.b64encode(f"aes-256-gcm:{uid}".encode()).decode()
+        return {
+            "ws": f"ss://{ss}@{domain}:443?plugin=xray-plugin;mux=0;path=/ss-ws;host={domain};tls;network=ws;host={domain}#{user}-WS",
+            "grpc": f"ss://{ss}@{domain}:443?plugin=xray-plugin;mux=0;serviceName=ss-grpc;host={domain};tls#{user}-gRPC",
+            "method": "aes-256-gcm",
+        }
+    return {}
+
+def _sub_token(proto, user, uid):
+    # Terikat UUID akun: renew tidak mengganti URL, akun dibuat ulang menggantinya.
+    return hmac.new(SECRET_KEY.encode(), f"sub:{proto}:{user}:{uid}".encode(),
+                    hashlib.sha256).hexdigest()[:32]
+
+def _sub_url(proto, user, uid, domain):
+    return f"https://{domain}/sub/{proto}/{user}/{_sub_token(proto, user, uid)}"
+
+def _read_int_file(path):
+    try:
+        return max(0, int(open(path).read().strip()))
+    except (OSError, ValueError):
+        return 0
+
+def _xray_live_stats(proto, user):
+    """Uplink/downlink hidup dari StatsService; 0 kalau Xray tidak menjawab."""
+    out = {"uplink": 0, "downlink": 0}
+    port = _XRAY_API_PORT.get(proto)
+    if not port:
+        return out
+    for direction in out:
+        try:
+            r = subprocess.run(
+                ["/usr/local/bin/xray", "api", "stats", f"--server=127.0.0.1:{port}",
+                 "-name", f"user>>>{user}>>>traffic>>>{direction}"],
+                capture_output=True, text=True, timeout=5)
+            m = re.search(r'"value"\s*:\s*(\d+)', r.stdout or "")
+            if m:
+                out[direction] = int(m.group(1))
+        except Exception:
+            pass
+    return out
+
+def _xray_usage(proto, user):
+    """(upload, download, total_limit) byte.
+
+    Daemon quota cuma menabung downlink: tiap 30 detik dia membaca
+    downlink, menambahkannya ke usage/<user>, lalu me-reset counter-nya.
+    Uplink ditabung terpisah di usage/<user>.up (daemon lama tidak
+    menabungnya, jadi upload sebelum perbaikan ini memang hilang).
+    Download = tabungan + counter hidup, jadi
+    angkanya segar dan tidak dobel.
+    """
+    live = _xray_live_stats(proto, user)
+    saved = _read_int_file(f"/etc/xray/{proto}/usage/{user}")
+    saved_up = _read_int_file(f"/etc/xray/{proto}/usage/{user}.up")
+    limit = _read_int_file(f"/etc/xray/{proto}/{user}")
+    return saved_up + live["uplink"], saved + live["downlink"], limit
+
+def _exp_epoch(exp_str):
+    exp_str = (exp_str or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return int(datetime.datetime.strptime(exp_str, fmt).timestamp())
+        except ValueError:
+            continue
+    return 0
+
+def _clash_yaml(proto, user, uid, domain):
+    q = lambda v: json.dumps(str(v))
+    proxies = []
+    def add(lines):
+        proxies.append(lines)
+    if proto == "shadowsocks":
+        for name, opts in [(f"{user}-WS", [f"      mode: websocket",
+                                            f"      host: {q(domain)}", "      path: /ss-ws",
+                                            "      tls: true"]),
+                           (f"{user}-gRPC", [f"      mode: grpc",
+                                              f"      host: {q(domain)}",
+                                              "      grpc-service-name: ss-grpc",
+                                              "      tls: true"])]:
+            add([f"  - name: {q(name)}", "    type: ss", f"    server: {q(domain)}",
+                 "    port: 443", "    cipher: aes-256-gcm", f"    password: {q(uid)}",
+                 "    udp: true", "    plugin: v2ray-plugin", "    plugin-opts:"] + opts)
+    else:
+        for name, port, tls, net in [(f"{user}-TLS", 443, True, "ws"),
+                                     (f"{user}-NonTLS", 80, False, "ws"),
+                                     (f"{user}-gRPC", 443, True, "grpc")]:
+            lines = [f"  - name: {q(name)}", f"    type: {proto}",
+                     f"    server: {q(domain)}", f"    port: {port}"]
+            if proto == "trojan":
+                lines.append(f"    password: {q(uid)}")
+            else:
+                lines.append(f"    uuid: {q(uid)}")
+            if proto == "vmess":
+                lines += ["    alterId: 0", "    cipher: auto"]
+            lines.append("    udp: true")
+            lines.append(f"    tls: {'true' if tls else 'false'}")
+            if tls:
+                lines.append(f"    servername: {q(domain)}")
+            lines.append(f"    network: {net}")
+            if net == "ws":
+                lines += ["    ws-opts:", f"      path: /whatever/{proto}",
+                          "      headers:", f"        Host: {q(domain)}"]
+            else:
+                lines += ["    grpc-opts:", f"      grpc-service-name: {proto}-grpc"]
+            add(lines)
+    names = []
+    for lines in proxies:
+        names.append(lines[0].split("name: ", 1)[1])
+    out = ["proxies:"]
+    for lines in proxies:
+        out += lines
+    out += ["proxy-groups:", "  - name: FST", "    type: select", "    proxies:"]
+    out += [f"      - {n}" for n in names]
+    out += ["rules:", "  - MATCH,FST", ""]
+    return "\n".join(out)
+
+@app.route(PREFIX + "/sub/<proto>/<user>/<token>")
+def subscription(proto, user, token):
+    proto = proto.lower()
+    if proto not in _XRAY_API_PORT or not safe_username(user):
+        response.status = 404
+        return "Not found"
+    found = next((u for u in list_xray_users(proto) if u["user"] == user), None)
+    uid = (found or {}).get("uuid") or (found or {}).get("password") or ""
+    if not found or not uid or not hmac.compare_digest(str(token), _sub_token(proto, user, uid)):
+        response.status = 404
+        return "Not found"
+    domain = get_domain()
+    upload, download, limit = _xray_usage(proto, user)
+    expire = _exp_epoch(found.get("expired"))
+    # total=0 dibaca aplikasi sebagai tanpa batas; expire tetap dikirim
+    # apa adanya, termasuk yang sudah lewat.
+    response.set_header("subscription-userinfo",
+                        f"upload={upload}; download={download}; total={limit}; expire={expire}")
+    response.set_header("profile-update-interval", "6")
+    response.set_header("profile-title",
+                        "base64:" + base64.b64encode(f"FST {proto.upper()} {user}".encode()).decode())
+    fmt = (request.query.get("format") or request.query.get("type") or "").lower()
+    ua = (request.get_header("User-Agent") or "").lower()
+    if fmt in ("clash", "yaml", "mihomo") or (not fmt and any(
+            k in ua for k in ("clash", "mihomo", "stash"))):
+        response.content_type = "text/yaml; charset=utf-8"
+        response.set_header("Content-Disposition",
+                            f'attachment; filename="fst-{proto}-{user}.yaml"')
+        return _clash_yaml(proto, user, uid, domain)
+    links = _xray_links(proto, user, uid, domain)
+    ordered = [links[k] for k in ("tls", "nontls", "ws", "grpc") if links.get(k)]
+    body = "\n".join(ordered)
+    response.content_type = "text/plain; charset=utf-8"
+    response.set_header("Content-Disposition",
+                        f'attachment; filename="fst-{proto}-{user}.txt"')
+    if fmt == "plain":
+        return body
+    return base64.b64encode(body.encode()).decode()
 
 # ====================== API: LIST ======================
 @app.route(PREFIX + "/api/list/<proto>", method=["GET", "POST"])
@@ -545,32 +884,15 @@ def api_cek(proto):
         if not found:
             return json_response({"ok": False, "msg": f"User {user} tidak ditemukan"}, 404)
         found["domain"] = domain
-        # generate link ulang
         uid = found.get("uuid") or found.get("password") or ""
-        if proto == "vmess" and uid:
-            conf_tls = {"v": "2", "ps": f"{user}-TLS", "add": domain, "port": "443", "id": uid, "aid": "0",
-                        "net": "ws", "type": "none", "host": domain, "path": f"/whatever/{proto}", "tls": "tls", "sni": domain}
-            conf_non = {"v": "2", "ps": f"{user}-NonTLS", "add": domain, "port": "80", "id": uid, "aid": "0",
-                        "net": "ws", "type": "none", "host": domain, "path": f"/whatever/{proto}", "tls": "none"}
-            conf_grpc = {"v": "2", "ps": f"{user}-gRPC", "add": domain, "port": "443", "id": uid, "aid": "0",
-                         "net": "grpc", "type": "none", "host": domain, "path": f"{proto}-grpc", "tls": "tls", "sni": domain}
-            found["tls"] = "vmess://" + base64.b64encode(json.dumps(conf_tls, separators=(',', ':')).encode()).decode()
-            found["nontls"] = "vmess://" + base64.b64encode(json.dumps(conf_non, separators=(',', ':')).encode()).decode()
-            found["grpc"] = "vmess://" + base64.b64encode(json.dumps(conf_grpc, separators=(',', ':')).encode()).decode()
-        elif proto == "vless" and uid:
-            found["tls"] = f"vless://{uid}@{domain}:443?path=%2Fwhatever%2Fvless&security=tls&encryption=none&host={domain}&type=ws&sni={domain}#{user}"
-            found["nontls"] = f"vless://{uid}@{domain}:80?path=%2Fwhatever%2Fvless&security=none&encryption=none&host={domain}&type=ws#{user}"
-            found["grpc"] = f"vless://{uid}@{domain}:443?mode=gun&security=tls&encryption=none&type=grpc&serviceName=vless-grpc&sni={domain}#{user}"
-        elif proto == "trojan" and uid:
-            found["tls"] = f"trojan://{uid}@{domain}:443?path=%2Fwhatever%2Ftrojan&security=tls&host={domain}&type=ws&sni={domain}#{user}"
-            found["nontls"] = f"trojan://{uid}@{domain}:80?path=%2Fwhatever%2Ftrojan&security=none&host={domain}&type=ws#{user}"
-            found["grpc"] = f"trojan://{uid}@{domain}:443?mode=gun&security=tls&type=grpc&serviceName=trojan-grpc&sni={domain}#{user}"
-        elif proto == "shadowsocks" and uid:
-            method = "aes-256-gcm"
-            ss_base64 = base64.b64encode(f"{method}:{uid}".encode()).decode()
-            found["ws"] = f"ss://{ss_base64}@{domain}:443?plugin=xray-plugin;mux=0;path=/ss-ws;host={domain};tls;network=ws;host={domain}#{user}-WS"
-            found["grpc"] = f"ss://{ss_base64}@{domain}:443?plugin=xray-plugin;mux=0;serviceName=ss-grpc;host={domain};tls#{user}-gRPC"
-            found["method"] = method
+        found.update(_xray_links(proto, user, uid, domain))
+        if uid:
+            found["subscription"] = _sub_url(proto, user, uid, domain)
+            up, down, limit = _xray_usage(proto, user)
+            found["usage_bytes"] = up + down
+            found["upload_bytes"] = up
+            found["download_bytes"] = down
+            found["quota_bytes"] = limit
         return json_response({"ok": True, **found})
 
     return json_response({"ok": False, "msg": "Protocol tidak dikenal"}, 400)
@@ -607,12 +929,14 @@ def api_del(proto):
         run_cmd(f"sed -i '/^### {user} /d' {db}")
         
         for path in (f"/etc/ssh/{user}", f"/var/www/html/ssh-{user}.txt", f"/etc/xray/log-createssh-{user}.log",
+                     f"/etc/ssh/quota/{user}", f"/etc/ssh/quota/usage/{user}", f"/etc/ssh/quota/usage/{user}.up", f"/etc/ssh/quota/locked/{user}",
                      f"/var/www/html/ssh-{user}-tcp.ovpn", f"/var/www/html/ssh-{user}-ssl.ovpn", f"/var/www/html/ssh-{user}-ws.ovpn"):
             try:
                 os.remove(path)
             except FileNotFoundError:
                 pass
 
+        _banner_sync()
         return json_response({
             "ok": True,
             "msg": f"Akun SSH {user} berhasil dihapus",
@@ -648,7 +972,7 @@ def api_del(proto):
         # hapus file terkait
         for f in [f"{conf_dir}/{user}", f"{conf_dir}/{user}IP",
                   f"{conf_dir}/{user}-tls.json", f"{conf_dir}/{user}-non.json",
-                  f"{conf_dir}/{user}-grpc.json", f"{conf_dir}/log-create-{user}.log",
+                  f"{conf_dir}/{user}-grpc.json", f"{conf_dir}/log-create-{user}.log", f"{conf_dir}/usage/{user}", f"{conf_dir}/usage/{user}.up",
                   f"/var/www/html/{proto}-{user}.txt"]:
             if os.path.exists(f):
                 try:
@@ -700,13 +1024,14 @@ def api_renew(proto):
                 raise ValueError
         except (TypeError, ValueError):
             return json_response({"ok": False, "msg": "iplim harus antara 0 dan 1000"}, 400)
+    ssh_quota = _ssh_quota_bytes(data)
+    if ssh_quota == "invalid":
+        return json_response({"ok": False, "msg": "quota harus antara 0 dan 1000000 GB"}, 400)
     if quota is not None:
         try:
-            quota = int(quota)
-            if not 0 <= quota <= 1_000_000:
-                raise ValueError
+            quota = int(float(quota))
         except (TypeError, ValueError):
-            return json_response({"ok": False, "msg": "quota harus antara 0 dan 1000000 GB"}, 400)
+            quota = None
 
     proto = proto.lower()
 
@@ -741,18 +1066,44 @@ def api_renew(proto):
         if iplim is not None:
             try:
                 iplim = int(iplim)
-                open(f"/etc/ssh/{user}", "w").write(str(iplim))
+                _tulis_rahasia(f"/etc/ssh/{user}", str(iplim))
             except:
                 pass
 
+        # Kunci kuota dibuka dari sini, dua jalan:
+        # - kuota baru disebut dan sekarang cukup (atau 0 = tanpa
+        #   batas): kuncinya dibuka, tabungan pemakaiannya tetap.
+        # - kuota tidak disebut: renew dianggap masa baru, tabungannya
+        #   dimulai dari nol lalu kuncinya dibuka.
+        # Kuota baru yang masih kurang tidak membuka apa pun, dan akun
+        # yang tidak terkunci tidak pernah direset pemakaiannya.
+        terkunci = os.path.exists(f"/etc/ssh/quota/locked/{user}")
+        kunci_dibuka = False
+        if ssh_quota is not None:
+            _ssh_quota_set(user, ssh_quota)
+            info = _ssh_quota_info(user)
+            if terkunci and (not info["quota_bytes"]
+                             or info["download_bytes"] <= info["quota_bytes"]):
+                kunci_dibuka = _ssh_quota_unlock(user)
+        elif terkunci:
+            for path in (f"/etc/ssh/quota/usage/{user}",
+                         f"/etc/ssh/quota/usage/{user}.up"):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            kunci_dibuka = _ssh_quota_unlock(user)
+        _banner_sync()
         return json_response({
             "ok": True,
             "msg": f"Akun SSH {user} berhasil diperpanjang",
+            **_ssh_quota_info(user),
             "user": user,
             "old_expired": old_exp,
             "expired": new_exp_full,
             "days_added": days,
-            "ip_limit": iplim
+            "ip_limit": iplim,
+            "quota_unlocked": kunci_dibuka
         })
 
     elif proto in ("vmess", "vless", "trojan", "shadowsocks"):
@@ -808,7 +1159,7 @@ def api_renew(proto):
             try:
                 quota = int(quota)
                 if quota > 0:
-                    open(f"{conf_dir}/{user}", "w").write(str(quota * 1024**3))
+                    _tulis_rahasia(f"{conf_dir}/{user}", str(quota * 1024**3))
                 else:
                     if os.path.exists(f"{conf_dir}/{user}"):
                         os.remove(f"{conf_dir}/{user}")
@@ -817,7 +1168,7 @@ def api_renew(proto):
         if iplim is not None:
             try:
                 iplim = int(iplim)
-                open(f"{conf_dir}/{user}IP", "w").write(str(iplim))
+                _tulis_rahasia(f"{conf_dir}/{user}IP", str(iplim))
             except:
                 pass
 
@@ -848,6 +1199,9 @@ def add_ssh():
     passwd = (data.get("pass") or data.get("password") or "").strip()
     expired = data.get("expi") or data.get("expired") or data.get("duration")
     iplim = data.get("iplim") or data.get("ip_limit") or "1"
+    ssh_quota = _ssh_quota_bytes(data)
+    if ssh_quota == "invalid":
+        return json_response({"ok": False, "msg": "quota harus antara 0 dan 1000000 GB"}, 400)
 
     if not user or not passwd or not expired:
         return json_response({"ok": False, "msg": "Parameter wajib: user, pass, expi"}, 400)
@@ -873,7 +1227,7 @@ def add_ssh():
     exp_date = (datetime.datetime.now() + datetime.timedelta(days=expired)).strftime("%Y-%m-%d")
     exp_full = (datetime.datetime.now() + datetime.timedelta(days=expired)).strftime("%Y-%m-%d %H:%M:%S")
 
-    if run_cmd(["useradd", "-e", exp_date, "-s", "/bin/false", "-M", user])[0] != 0:
+    if run_cmd(["useradd", "-e", exp_date, "-s", "/usr/local/bin/fst-banner", "-M", user])[0] != 0:
         return json_response({"ok": False, "msg": "Gagal membuat user Linux"}, 500)
 
     if run_cmd(["chpasswd"], input_text=f"{user}:{passwd}\n")[0] != 0:
@@ -884,11 +1238,14 @@ def add_ssh():
 
     if iplim > 0:
         os.makedirs("/etc/ssh", exist_ok=True)
-        open(f"/etc/ssh/{user}", "w").write(str(iplim))
+        _tulis_rahasia(f"/etc/ssh/{user}", str(iplim))
 
     os.makedirs("/etc/ssh", exist_ok=True)
-    with open("/etc/ssh/.ssh.db", "a") as f:
-        f.write(f"### {user} {exp_full}\n")
+    _tambah_rahasia("/etc/ssh/.ssh.db", f"### {user} {exp_full}\n")
+    # Akun baru tidak mewarisi pemakaian atau kunci nama yang pernah dipakai.
+    _ssh_quota_clean(user)
+    _ssh_quota_set(user, ssh_quota or 0)
+    _banner_sync()
 
     details = _ssh_details(user, passwd, exp_full)
 
@@ -899,6 +1256,7 @@ def add_ssh():
         "pass": passwd,
         "expired": exp_full,
         "ip_limit": iplim,
+        **_ssh_quota_info(user),
         **details
     })
 
@@ -1093,13 +1451,14 @@ def add_xray(protocol):
 
     os.makedirs(conf_dir, exist_ok=True)
     if not os.path.exists(conf_file):
-        open(conf_file, "w").write('{"inbounds": []}')
+        _config_xray_baru(conf_file)
 
     if os.path.exists(conf_file) and f"### {user} " in open(conf_file).read():
         return json_response({"ok": False, "msg": f"Username {user} sudah digunakan"}, 409)
     if os.path.exists(db_file) and f"### {user} " in open(db_file).read():
         return json_response({"ok": False, "msg": f"Username {user} sudah digunakan"}, 409)
 
+    _xray_clean_sisa(protocol, user)
     uid = str(uuid.uuid4())
     exp_date = (datetime.datetime.now() + datetime.timedelta(days=duration)).strftime("%Y-%m-%d")
     exp_full = (datetime.datetime.now() + datetime.timedelta(days=duration)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1125,16 +1484,15 @@ def add_xray(protocol):
             "id": uid, "aid": "0", "net": net, "path": path, "type": "none",
             "host": domain, "tls": tls
         }
-        open(f"{conf_dir}/{user}-{mode}.json", "w").write(json.dumps(conf, indent=2))
+        _tulis_rahasia(f"{conf_dir}/{user}-{mode}.json", json.dumps(conf, indent=2))
 
     if quota > 0:
-        open(f"{conf_dir}/{user}", "w").write(str(quota * 1024**3))
-        open(f"{conf_dir}/{user}IP", "w").write(str(ip_limit))
+        _tulis_rahasia(f"{conf_dir}/{user}", str(quota * 1024**3))
+        _tulis_rahasia(f"{conf_dir}/{user}IP", str(ip_limit))
     elif ip_limit > 0:
-        open(f"{conf_dir}/{user}IP", "w").write(str(ip_limit))
+        _tulis_rahasia(f"{conf_dir}/{user}IP", str(ip_limit))
 
-    with open(db_file, "a") as f:
-        f.write(f"### {user} {exp_full} {uid}\n")
+    _tambah_rahasia(db_file, f"### {user} {exp_full} {uid}\n")
 
     run_cmd(f"systemctl restart {protocol}@config")
 
@@ -1169,6 +1527,7 @@ def add_xray(protocol):
         "ok": True, "protocol": protocol, "user": user, "uuid": uid,
         "expired": exp_full, "quota_gb": quota, "ip_limit": ip_limit, "domain": domain,
         "tls": tls_link, "nontls": non_link, "grpc": grpc_link, "link": link,
+        "subscription": _sub_url(protocol, user, uid, domain),
         "slowdns_ns": ns_domain, "slowdns_pubkey": pubkey,
         "slowdns_hc_ns": hc_ns, "slowdns_hc_pubkey": hc_pubkey
     })
@@ -1214,10 +1573,11 @@ def add_shadowsocks():
 
     os.makedirs(conf_dir, exist_ok=True)
     if not os.path.exists(conf_file):
-        open(conf_file, "w").write('{"inbounds": []}')
+        _config_xray_baru(conf_file)
 
     if os.path.exists(conf_file) and f"### {user} " in open(conf_file).read():
         return json_response({"ok": False, "msg": f"Username {user} sudah digunakan"}, 409)
+    _xray_clean_sisa("shadowsocks", user)
 
     password = str(uuid.uuid4())
     method = "aes-256-gcm"
@@ -1234,13 +1594,12 @@ def add_shadowsocks():
         return json_response({"ok": False, "msg": "Gagal inject user ke config.json"}, 500)
 
     if quota > 0:
-        open(f"{conf_dir}/{user}", "w").write(str(quota * 1024**3))
-        open(f"{conf_dir}/{user}IP", "w").write(str(ip_limit))
+        _tulis_rahasia(f"{conf_dir}/{user}", str(quota * 1024**3))
+        _tulis_rahasia(f"{conf_dir}/{user}IP", str(ip_limit))
     elif ip_limit > 0:
-        open(f"{conf_dir}/{user}IP", "w").write(str(ip_limit))
+        _tulis_rahasia(f"{conf_dir}/{user}IP", str(ip_limit))
 
-    with open(db_file, "a") as f:
-        f.write(f"### {user} {exp_full} {password}\n")
+    _tambah_rahasia(db_file, f"### {user} {exp_full} {password}\n")
 
     run_cmd("systemctl restart shadowsocks@config")
 
@@ -1260,29 +1619,32 @@ def add_shadowsocks():
         "ok": True, "protocol": "shadowsocks", "user": user, "password": password,
         "method": method, "expired": exp_full, "quota_gb": quota, "ip_limit": ip_limit,
         "domain": domain, "ws": ss_ws, "grpc": ss_grpc, "link": link,
+        "subscription": _sub_url("shadowsocks", user, password, domain),
         "slowdns_ns": ns_domain, "slowdns_pubkey": pubkey,
         "slowdns_hc_ns": hc_ns, "slowdns_hc_pubkey": hc_pubkey
     })
 
 # ====================== TRIAL (buat akun singkat) ======================
 
-def _create_ssh_trial(user, days):
+def _create_ssh_trial(user, days, quota=0):
     """Buat akun trial SSH dengan info selengkap akun reguler;
     kembalikan dict hasil atau None bila useradd gagal."""
     passwd = secrets.token_hex(4)
     exp_date = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
     exp_full = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-    if run_cmd(["useradd", "-e", exp_date, "-s", "/bin/false", "-M", user])[0] != 0:
+    if run_cmd(["useradd", "-e", exp_date, "-s", "/usr/local/bin/fst-banner", "-M", user])[0] != 0:
         return None
     run_cmd(["chpasswd"], input_text=f"{user}:{passwd}\n")
     run_cmd(f"passwd -u {user}")
-    open(f"/etc/ssh/{user}", "w").write("1")
-    with open("/etc/ssh/.ssh.db", "a") as f:
-        f.write(f"### {user} {exp_full}\n")
+    _tulis_rahasia(f"/etc/ssh/{user}", "1")
+    _tambah_rahasia("/etc/ssh/.ssh.db", f"### {user} {exp_full}\n")
+    _ssh_quota_clean(user)
+    _ssh_quota_set(user, quota or 0)
+    _banner_sync()
     details = _ssh_details(user, passwd, exp_full)
     return {
         "ok": True, "protocol": "ssh", "user": user, "pass": passwd,
-        "expired": exp_full, "ip_limit": 1, "domain": details["host"],
+        "expired": exp_full, "ip_limit": 1, "domain": details["host"], **_ssh_quota_info(user),
         **details, "trial": True
     }
 
@@ -1346,14 +1708,14 @@ def api_public_trial():
     return _create_trial(proto, 1)
 
 
-def _create_trial(proto, days):
+def _create_trial(proto, days, quota=0):
     """Inti pembuatan akun trial semua protokol (dipakai panel admin
     dan trial publik). Mengembalikan respons JSON siap kirim."""
     proto = proto.lower()
     user = "trial-" + secrets.token_hex(3)
 
     if proto == "ssh":
-        result = _create_ssh_trial(user, days)
+        result = _create_ssh_trial(user, days, quota)
         if result is None:
             return json_response({"ok": False, "msg": "Gagal buat user trial"}, 500)
         return json_response(result)
@@ -1369,7 +1731,8 @@ def _create_trial(proto, days):
         db_file = f"{conf_dir}/.{proto}.db"
         os.makedirs(conf_dir, exist_ok=True)
         if not os.path.exists(conf_file):
-            open(conf_file, "w").write('{"inbounds": []}')
+            _config_xray_baru(conf_file)
+        _xray_clean_sisa(proto, user)
         uid = str(uuid.uuid4())
         exp_date = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
         exp_full = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
@@ -1379,8 +1742,9 @@ def _create_trial(proto, days):
         entry = f'### {user} {exp_date}\\n}},{{"id": "{uid}","email": "{user}"'
         run_cmd(f"sed -i '/{marker_ws}$/a\\{entry}' {conf_file}")
         run_cmd(f"sed -i '/{marker_grpc}$/a\\{entry}' {conf_file}")
-        with open(db_file, "a") as f:
-            f.write(f"### {user} {exp_full} {uid}\n")
+        _tambah_rahasia(db_file, f"### {user} {exp_full} {uid}\n")
+        if quota:
+            _tulis_rahasia(f"{conf_dir}/{user}", str(int(quota)))
         run_cmd(f"systemctl restart {proto}@config")
         if proto == "vmess":
             conf_tls = {"v": "2", "ps": f"{user}-TLS", "add": domain, "port": "443", "id": uid, "aid": "0",
@@ -1410,9 +1774,9 @@ def _create_trial(proto, days):
             [("Link TLS", tls_link), ("Link Non-TLS", non_link), ("Link gRPC", grpc_link)])
         return json_response({
             "ok": True, "protocol": proto, "user": user, "uuid": uid,
-            "expired": exp_full, "quota_gb": 0, "ip_limit": 1, "domain": domain,
+            "expired": exp_full, "quota_gb": round((quota or 0)/1024**3, 2), "ip_limit": 1, "domain": domain,
             "tls": tls_link, "nontls": non_link, "grpc": grpc_link,
-            "link": link, "trial": True,
+            "link": link, "trial": True, "subscription": _sub_url(proto, user, uid, domain),
             "slowdns_ns": ns_domain, "slowdns_pubkey": pubkey,
             "slowdns_hc_ns": hc_ns, "slowdns_hc_pubkey": hc_pubkey
         })
@@ -1422,8 +1786,9 @@ def _create_trial(proto, days):
         conf_file = f"{conf_dir}/config.json"
         db_file = f"{conf_dir}/.shadowsocks.db"
         os.makedirs(conf_dir, exist_ok=True)
+        _xray_clean_sisa("shadowsocks", user)
         if not os.path.exists(conf_file):
-            open(conf_file, "w").write('{"inbounds": []}')
+            _config_xray_baru(conf_file)
         password = str(uuid.uuid4())
         method = "aes-256-gcm"
         exp_date = (datetime.datetime.now() + datetime.timedelta(days=days)).strftime("%Y-%m-%d")
@@ -1432,8 +1797,9 @@ def _create_trial(proto, days):
         entry = f'### {user} {exp_date}\\n}},{{"password": "{password}","method": "{method}","email": "{user}"'
         run_cmd(f"sed -i '/#ssws$/a\\{entry}' {conf_file}")
         run_cmd(f"sed -i '/#ssgrpc$/a\\{entry}' {conf_file}")
-        with open(db_file, "a") as f:
-            f.write(f"### {user} {exp_full} {password}\n")
+        _tambah_rahasia(db_file, f"### {user} {exp_full} {password}\n")
+        if quota:
+            _tulis_rahasia(f"{conf_dir}/{user}", str(int(quota)))
         run_cmd("systemctl restart shadowsocks@config")
         ss_base64 = base64.b64encode(f"{method}:{password}".encode()).decode()
         ss_ws = f"ss://{ss_base64}@{domain}:443?plugin=xray-plugin;mux=0;path=/ss-ws;host={domain};tls;network=ws;host={domain}#{user}-WS"
@@ -1448,9 +1814,9 @@ def _create_trial(proto, days):
             [("Link WebSocket", ss_ws), ("Link gRPC", ss_grpc)])
         return json_response({
             "ok": True, "protocol": "shadowsocks", "user": user, "password": password,
-            "method": method, "expired": exp_full, "quota_gb": 0, "ip_limit": 1,
+            "method": method, "expired": exp_full, "quota_gb": round((quota or 0)/1024**3, 2), "ip_limit": 1,
             "domain": domain, "ws": ss_ws, "grpc": ss_grpc,
-            "link": link, "trial": True,
+            "link": link, "trial": True, "subscription": _sub_url("shadowsocks", user, password, domain),
             "slowdns_ns": ns_domain, "slowdns_pubkey": pubkey,
             "slowdns_hc_ns": hc_ns, "slowdns_hc_pubkey": hc_pubkey
         })
@@ -1473,7 +1839,10 @@ def api_trial(proto):
     except (TypeError, ValueError):
         return json_response({"ok": False, "msg": "Durasi trial harus 1-7 hari"}, 400)
 
-    return _create_trial(proto, days)
+    quota = _ssh_quota_bytes(data)
+    if quota == "invalid":
+        return json_response({"ok": False, "msg": "quota harus antara 0 dan 1000000 GB"}, 400)
+    return _create_trial(proto, days, quota or 0)
 
 
 
@@ -2031,7 +2400,7 @@ label{color:#aaa99f;font-size:.72rem;letter-spacing:.025em}input{border-color:rg
         </div>
         <div id="renew-quota" class="hidden">
           <label>Kuota GB (opsional)</label>
-          <input type="number" name="quota" placeholder="kosong = tidak ubah">
+          <input type="number" name="quota" step="any" min="0" placeholder="kosong = tidak ubah, 0 = unlimited">
         </div>
         <button type="submit" class="btn btn-warn">Perpanjang</button>
       </form>
@@ -2056,6 +2425,8 @@ label{color:#aaa99f;font-size:.72rem;letter-spacing:.025em}input{border-color:rg
       <form onsubmit="doTrial(event)">
         <label>Durasi Trial (hari)</label>
         <input type="number" name="expi" value="1" min="1" max="7">
+        <label>Kuota GB (0=unlimited)</label>
+        <input type="number" name="quota" value="0" min="0" step="any">
         <p class="hint">Username otomatis: trial-xxxxxx</p>
         <button type="submit" class="btn btn-ok">Buat Trial</button>
       </form>
@@ -2087,6 +2458,7 @@ label{color:#aaa99f;font-size:.72rem;letter-spacing:.025em}input{border-color:rg
             <div><label>Masa Aktif (hari)</label><input type="number" name="expi" value="30" min="1" required></div>
             <div><label>Batas IP</label><input type="number" name="iplim" value="2" min="1"></div>
           </div>
+          <label>Kuota GB (0=unlimited)</label><input type="number" name="quota_ssh" value="0" min="0" step="any">
         </div>
         <div id="xray-fields" class="hidden">
           <label>Username</label>
@@ -2207,7 +2579,7 @@ function switchProto(p, el){
   updateCreateForm();
   if(currentAction === "list") loadList();
   var rq = $("#renew-quota");
-  if(rq) rq.classList.toggle("hidden", p === "ssh");
+  if(rq) rq.classList.remove("hidden");
 }
 
 function switchAction(a, el){
@@ -2318,6 +2690,7 @@ function formatLinks(j){
   add("Non-TLS", j.nontls);
   add("gRPC", j.grpc);
   add("WS", j.ws);
+  add("Subscription (info kuota di aplikasi)", j.subscription);
   if(j.link) h += '<br><a href="' + escapeHTML(j.link) + '" target="_blank" rel="noopener noreferrer" style="color:#a5b4fc;font-size:.84rem">Download Config</a>';
   return h;
 }
@@ -2394,7 +2767,7 @@ function doCreate(e){
   setBusy(btn, "Membuat akun...", true);
 
   var data = currentProto === "ssh"
-    ? { user: f.user.value, pass: f.pass.value, expi: f.expi.value, iplim: f.iplim.value }
+    ? { user: f.user.value, pass: f.pass.value, expi: f.expi.value, iplim: f.iplim.value, quota: f.quota_ssh.value }
     : { user: f.user_x.value, expi: f.expi_x.value, quota: f.quota.value, iplim: f.iplim_x.value };
 
   api(currentProto, data).then(function(j){
@@ -2444,14 +2817,14 @@ function loadList(){
       if(!j.ok){ box.innerHTML = '<div class="empty" style="color:#f87171">' + escapeHTML(j.msg||"Gagal") + '</div>'; return; }
       if(!j.users || !j.users.length){ box.innerHTML = '<div class="empty">Belum ada akun ' + currentProto.toUpperCase() + '</div>'; return; }
       var h = '<div class="twrap"><table><thead><tr><th>User</th><th>Expired</th><th>Sisa</th>';
-      if(currentProto !== "ssh") h += "<th>Kuota</th>";
+      h += "<th>Kuota</th>";
       h += "<th>IP</th><th>Aksi</th></tr></thead><tbody>";
       j.users.forEach(function(u){
         var b = u.days_left > 7 ? "badge-ok" : (u.days_left > 0 ? "badge-warn" : "badge-exp");
         h += "<tr><td><b>" + escapeHTML(u.user) + "</b></td>";
         h += "<td style='color:#8494ad;font-size:.76rem'>" + escapeHTML(u.expired) + "</td>";
         h += "<td><span class='badge " + b + "'>" + escapeHTML(u.days_left) + " hari</span></td>";
-        if(currentProto !== "ssh") h += "<td>" + escapeHTML(u.quota_gb||0) + " GB</td>";
+        h += "<td>" + (u.quota_locked ? "<span class='badge badge-exp'>Kuota habis</span>" : (u.quota_gb ? escapeHTML(u.quota_gb) + " GB" : "∞")) + "</td>";
         h += "<td>" + escapeHTML(u.ip_limit||"-") + "</td><td class='actions'>";
         h += "<button class='act-cek' data-act='cek' data-user='" + escapeHTML(u.user) + "'>Cek</button>";
         h += "<button class='act-renew' data-act='renew' data-user='" + escapeHTML(u.user) + "'>Renew</button>";
@@ -2472,6 +2845,7 @@ function cekUser(user){
       if(j.uuid) h += "<b>UUID:</b> " + escapeHTML(j.uuid) + "<br>";
       if(j.password) h += "<b>Pass:</b> " + escapeHTML(j.password) + "<br>";
       if(j.quota_gb !== undefined) h += "<b>Kuota:</b> " + escapeHTML(j.quota_gb) + " GB<br>";
+      if(j.quota_locked) h += "<b>Status:</b> Kuota habis, akun dikunci. Perpanjang akun ini atau tambah kuotanya buat membuka lagi.<br>";
       h += "<b>IP:</b> " + escapeHTML(j.ip_limit||"-") + "<br>" + formatLinks(j);
       showResult("result-list", true, h);
     } else showResult("result-list", false, escapeHTML(j.msg||"Gagal"));
@@ -2499,6 +2873,8 @@ function doRenew(e){
   api("renew/" + currentProto, data).then(function(j){
     if(j.ok){
       var h = '<div class="success-mark">✓</div><b>Akun berhasil diperpanjang</b><br><br><b>User:</b> ' + escapeHTML(j.user) + '<br><b>Sebelumnya:</b> ' + escapeHTML(j.old_expired) + '<br><b>Sekarang:</b> ' + escapeHTML(j.expired) + '<br><b>+' + escapeHTML(j.days_added) + ' hari</b>';
+      if(j.quota_unlocked) h += '<br><b>Kunci kuota dibuka,</b> akunnya bisa login lagi.';
+      else if(j.quota_locked) h += '<br><b>Akun masih terkunci:</b> kuota barunya masih kurang dari pemakaian yang sudah tercatat.';
       showResult("result-renew", true, h); showModal("Perpanjangan berhasil", h);
     } else showResult("result-renew", false, escapeHTML(j.msg||"Gagal"));
   }).catch(function(err){ showResult("result-renew", false, escapeHTML(err.message)); })
@@ -2525,7 +2901,7 @@ function doTrial(e){
   e.preventDefault();
   var f = e.target, btn = f.querySelector("button");
   setBusy(btn, "Membuat trial...", true);
-  api("trial/" + currentProto, { expi: f.expi.value }).then(function(j){
+  api("trial/" + currentProto, { expi: f.expi.value, quota: f.quota ? f.quota.value : 0 }).then(function(j){
     if(j.ok){
       var h = '<div class="success-mark">✓</div><b>Akun trial berhasil dibuat</b><br><br><b>User:</b> ' + escapeHTML(j.user) + '<br>';
       if(j.pass) h += '<b>Password:</b> ' + escapeHTML(j.pass) + '<br>';
@@ -3017,7 +3393,313 @@ fetch('/api/license').then(function(r){return r.json()}).then(function(st){
 '''
 
 
+
+# ================= JEMBATAN MIGRASI BANNER (2026-12-19) =================
+#
+# Kenapa panel/ws.py tiba-tiba boleh menjalankan fst-update sendiri?
+#
+# Updater lama di VPS pelanggan belum kenal file banner/kuota. Dia
+# memang mengganti /usr/bin/fst-update di tengah jalan, tapi proses
+# yang sedang jalan tetap kode lama, jadi tanpa jembatan ini banner
+# baru terpasang kalau pengguna update dua kali. Agus menegaskan satu
+# kali update harus cukup.
+#
+# Panel dan ws.py satu-satunya file yang updater lama pasang DAN
+# jalankan: panel di-restart sebelum binary baru diunduh, ws.py
+# sesudahnya. Jadi kodenya wajib tinggal di dua file ini, bukan file
+# helper baru yang updater lama tidak akan pernah unduh. Blok ini
+# sengaja diduplikat persis di fst-api.py dan ws.py; kalau diubah,
+# ubah dua-duanya. Panel jembatan utamanya (root penuh), ws.py
+# cadangan kalau panel tidak jalan, dan ws.py menahan diri sebentar
+# supaya panel dapat giliran duluan.
+#
+# Jalur normalnya membosankan: sesudah start, thread latar melihat
+# banner sudah lengkap lalu mati. Dia cuma bekerja kalau komponennya
+# belum lengkap, dan itu pun sesudah menunggu fst-update yang sedang
+# jalan selesai lalu memeriksa ulang, karena updater baru yang
+# sedang jalan memang akan memasangnya sendiri di langkah banner.
+#
+# Kenapa ini tidak bisa muter tanpa akhir:
+#
+#   * Percobaan dicatat ke disk SEBELUM update diluncurkan, jadi
+#     restart panel/ws di tengah update (updater memang me-restart
+#     dua-duanya) tidak menghapus hitungannya. Tanpa itu, banner yang
+#     404 di repo jadi lingkaran update selamanya: update gagal,
+#     layanan hidup lagi, banner tetap belum ada, update lagi.
+#   * Jatahnya tiga percobaan per binary fst-update, dikenali dari
+#     hash-nya, dengan jeda membesar. Habis itu berhenti dan cuma
+#     meninggalkan baris log; update manual dari menu tetap jalan.
+#     Binary yang berganti dapat jatah baru karena itu rilis baru,
+#     tapi catatan binary lama tetap disimpan, jadi repo yang
+#     bolak-balik menyajikan dua binary tidak bisa me-reset jatah.
+#   * Dua jembatan tidak bisa jalan barengan: satu flock bersama,
+#     ditambah nama unit systemd yang tetap sehingga systemd sendiri
+#     menolak unit kedua dengan nama sama.
+#   * Update-nya diluncurkan lewat systemd-run, bukan anak proses
+#     biasa. Anak proses layanan systemd ikut mati kalau layanannya
+#     di-restart, dan updater me-restart panel dan ws. Dari ws.py
+#     lebih parah lagi: unitnya CapabilityBoundingSet terbatas plus
+#     NoNewPrivileges, jadi anak prosesnya kehilangan CAP_CHOWN dan
+#     kawan-kawannya. Unit transien dimulai PID 1, jadi dia dapat
+#     capability penuh dan selamat dari restart dua-duanya.
+#   * Installer tidak pernah diganggu. Dia menyalakan ws sebelum
+#     langkah banner-nya, jadi ws yang baru hidup memang melihat
+#     banner belum ada. Thread yang pernah melihat installer jalan
+#     tidak akan memicu update sama sekali: installer yang selesai
+#     meninggalkan banner lengkap, yang gagal harus dijalankan ulang
+#     manusia, bukan ditambal updater di VPS setengah jadi. Unit
+#     panel yang belum ada juga menghentikan jembatan, karena panel
+#     dipasang sesudah banner; itu yang menjaga install gagal tetap
+#     aman sesudah reboot.
+#
+# Sesudah banner lengkap di semua VPS, blok ini cuma satu pemeriksaan
+# file pas start. Updater baru juga menjalankan dirinya ulang kalau
+# binary-nya berganti, jadi masalah yang sama tidak terulang untuk
+# komponen masa depan; jembatan ini khusus menyeberangkan updater
+# lama yang belum punya kemampuan itu.
+
+_MIGRASI_DIR = "/var/lib/fst"
+_MIGRASI_STATE = _MIGRASI_DIR + "/banner-migrasi.json"
+_MIGRASI_LOCK = _MIGRASI_DIR + "/banner-migrasi.lock"
+_MIGRASI_SKRIP = ("/usr/local/bin/fst-banner", "/usr/local/bin/fst-banner-sync",
+                  "/usr/local/bin/fst-ssh-quota")
+_MIGRASI_UNIT = ("/etc/systemd/system/fst-banner.service",
+                 "/etc/systemd/system/fst-banner.path",
+                 "/etc/systemd/system/fst-banner.timer",
+                 "/etc/systemd/system/fst-ssh-quota.service")
+# Symlink hasil systemctl enable. Unit yang cuma ada di disk tapi
+# tidak pernah dinyalakan bukan banner yang jalan.
+_MIGRASI_AKTIF = ("/etc/systemd/system/multi-user.target.wants/fst-banner.path",
+                  "/etc/systemd/system/timers.target.wants/fst-banner.timer",
+                  "/etc/systemd/system/multi-user.target.wants/fst-ssh-quota.service")
+_MIGRASI_INCLUDE = re.compile(r"(?m)^[ \t]*Include[ \t]+(/etc/ssh/)?sshd_config\.d/\*\.conf")
+
+
+def _migrasi_log(sumber, pesan):
+    try:
+        print("[fst-migrasi/%s] %s" % (sumber, pesan), flush=True)
+    except Exception:
+        pass
+
+
+def _migrasi_angka_env(nama, bawaan):
+    try:
+        return float(os.environ[nama])
+    except Exception:
+        return bawaan
+
+
+def _migrasi_jeda():
+    """Jeda sebelum percobaan ke-1, ke-2, ke-3. Panjang daftarnya
+    adalah jatah percobaannya, jadi tidak ada angka kedua yang bisa
+    tidak sinkron dengan yang ini. Env cuma buat sandbox, supaya tes
+    404 tidak menunggu berjam-jam."""
+    mentah = os.environ.get("FST_BANNER_MIGRASI_JEDA", "")
+    if mentah:
+        try:
+            jeda = [float(x) for x in mentah.split(",") if x.strip() != ""]
+            if jeda:
+                return jeda
+        except ValueError:
+            pass
+    return [0.0, 1800.0, 21600.0]  # sekarang, +30 menit, +6 jam
+
+
+def _migrasi_lengkap():
+    for f in _MIGRASI_SKRIP:
+        if not (os.path.isfile(f) and os.access(f, os.X_OK) and os.path.getsize(f) > 0):
+            return False
+    for f in _MIGRASI_UNIT:
+        if not (os.path.isfile(f) and os.path.getsize(f) > 0):
+            return False
+    for f in _MIGRASI_AKTIF:
+        if not os.path.lexists(f):
+            return False
+    if not os.path.isfile("/etc/ssh/sshd_config.d/90-fst-banner.conf"):
+        return False
+    try:
+        with open("/etc/ssh/sshd_config", "r", errors="replace") as fh:
+            return bool(_MIGRASI_INCLUDE.search(fh.read()))
+    except OSError:
+        return False
+
+
+def _migrasi_proses():
+    """(updater_jalan, installer_jalan) dari /proc.
+
+    Yang dilihat nama binary-nya, dari exe kalau boleh dibaca dan dari
+    argv[0] kalau tidak. Proses sendiri dan anak systemd-run kita
+    tidak ikut: nama mereka python3/systemd-run, sedangkan updater
+    yang diluncurkan unit transien memang muncul sebagai fst-update
+    dan memang harus ditunggu."""
+    updater = installer = False
+    try:
+        daftar = os.listdir("/proc")
+    except OSError:
+        return False, False
+    for pid in daftar:
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        nama = ""
+        try:
+            nama = os.path.basename(os.readlink("/proc/%s/exe" % pid))
+            if nama.endswith(" (deleted)"):
+                nama = nama[:-len(" (deleted)")]
+        except OSError:
+            nama = ""
+        if not nama:
+            try:
+                with open("/proc/%s/cmdline" % pid, "rb") as fh:
+                    argv0 = fh.read().split(b"\0")[0].decode("utf-8", "replace")
+                nama = os.path.basename(argv0)
+            except OSError:
+                continue
+        if nama == "fst-update":
+            updater = True
+        elif nama.startswith("install-fst"):
+            installer = True
+    return updater, installer
+
+
+def _migrasi_hash_updater():
+    h = hashlib.sha256()
+    with open("/usr/bin/fst-update", "rb") as fh:
+        for blok in iter(lambda: fh.read(1 << 20), b""):
+            h.update(blok)
+    return h.hexdigest()
+
+
+def _migrasi_baca_state():
+    try:
+        with open(_MIGRASI_STATE, "r") as fh:
+            state = json.load(fh)
+        if isinstance(state, dict) and isinstance(state.get("binary"), dict):
+            return state
+    except Exception:
+        pass
+    return {"binary": {}}
+
+
+def _migrasi_tulis_state(state):
+    # Temp + rename, karena proses ini bisa dimatikan restart kapan
+    # saja dan state setengah jadi akan terbaca kosong, yang artinya
+    # jatah percobaan kembali penuh.
+    os.makedirs(_MIGRASI_DIR, exist_ok=True)
+    sementara = "%s.tmp.%d" % (_MIGRASI_STATE, os.getpid())
+    with open(sementara, "w") as fh:
+        json.dump(state, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(sementara, 0o600)
+    os.replace(sementara, _MIGRASI_STATE)
+
+
+def _migrasi_jalankan(sumber, tunda):
+    poll = _migrasi_angka_env("FST_BANNER_MIGRASI_POLL", 5.0)
+    jeda = _migrasi_jeda()
+    kunci = None
+    sudah_tunda = False
+    while True:
+        if _migrasi_lengkap():
+            return
+        updater, installer = _migrasi_proses()
+        if installer:
+            _migrasi_log(sumber, "installer sedang jalan, jembatan tidak ikut campur")
+            return
+        if updater:
+            time.sleep(poll)
+            continue
+        if tunda and not sudah_tunda:
+            # Cadangan memberi panel kesempatan mengambil kunci dulu.
+            sudah_tunda = True
+            time.sleep(tunda)
+            continue
+        if kunci is None:
+            try:
+                os.makedirs(_MIGRASI_DIR, exist_ok=True)
+                kunci = open(_MIGRASI_LOCK, "a+")
+                fcntl.flock(kunci, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if kunci is not None:
+                    kunci.close()
+                    kunci = None
+                time.sleep(poll)  # jembatan sebelah yang pegang
+                continue
+            # Di bawah kunci periksa ulang dua-duanya: antara cek di
+            # atas dan kunci didapat, sebelah bisa saja baru selesai.
+            continue
+
+        # Kunci dipegang, tidak ada updater/installer, belum lengkap.
+        try:
+            sidik = _migrasi_hash_updater()
+        except OSError as e:
+            _migrasi_log(sumber, "/usr/bin/fst-update tidak bisa dibaca (%s), berhenti" % e)
+            return
+        state = _migrasi_baca_state()
+        catatan = state["binary"].get(sidik) or {"percobaan": 0, "terakhir": 0}
+        ke = int(catatan.get("percobaan", 0))
+        if ke >= len(jeda):
+            _migrasi_log(sumber, "banner belum lengkap tapi jatah %d percobaan untuk "
+                         "fst-update ini sudah habis; jalankan update manual dari menu "
+                         "sesudah penyebabnya beres (lihat journalctl -u fst-banner-migrasi)"
+                         % len(jeda))
+            return
+        sisa = float(catatan.get("terakhir", 0)) + jeda[ke] - time.time() if ke else 0.0
+        if sisa > 0:
+            time.sleep(min(sisa, poll))
+            continue
+
+        catatan = {"percobaan": ke + 1, "terakhir": time.time(), "sumber": sumber}
+        state["binary"][sidik] = catatan
+        # Simpan beberapa binary terakhir saja; yang penting binary
+        # yang baru saja diganti tidak langsung dilupakan.
+        if len(state["binary"]) > 4:
+            urut = sorted(state["binary"].items(),
+                          key=lambda kv: kv[1].get("terakhir", 0), reverse=True)
+            state["binary"] = dict(urut[:4])
+        _migrasi_tulis_state(state)
+
+        perintah = ["systemd-run", "--unit=fst-banner-migrasi", "--collect",
+                    "--wait", "--quiet",
+                    "--description=FST migrasi banner SSH (update sekali jalan)"]
+        for nama in ("FST_UPDATE_BASE", "FST_UPDATE_GO_BASE"):
+            if os.environ.get(nama):
+                perintah.append("--setenv=%s=%s" % (nama, os.environ[nama]))
+        perintah.append("/usr/bin/fst-update")
+        _migrasi_log(sumber, "banner/kuota belum lengkap, menjalankan fst-update "
+                     "percobaan %d dari %d lewat unit systemd sendiri"
+                     % (ke + 1, len(jeda)))
+        try:
+            hasil = subprocess.run(perintah)
+            _migrasi_log(sumber, "fst-update selesai dengan kode %d" % hasil.returncode)
+        except Exception as e:
+            _migrasi_log(sumber, "systemd-run gagal diluncurkan: %s" % e)
+        # Putaran berikutnya menilai ulang dari disk. Proses ini
+        # sendiri biasanya sudah di-restart updater di tengah jalan,
+        # dan penggantinya yang menemukan banner lengkap.
+
+
+def _migrasi_mulai(sumber, tunda=0.0):
+    if os.geteuid() != 0:
+        return
+    if not os.path.isfile("/etc/systemd/system/fst-api.service"):
+        return  # instalasi belum jadi; lihat komentar di atas
+    if not os.access("/usr/bin/fst-update", os.X_OK):
+        return
+    if tunda:  # cuma cadangan yang menahan diri
+        tunda = _migrasi_angka_env("FST_BANNER_MIGRASI_TUNDA", tunda)
+
+    def aman():
+        try:
+            _migrasi_jalankan(sumber, tunda)
+        except Exception as e:  # jembatan tidak boleh menjatuhkan layanan
+            _migrasi_log(sumber, "jembatan berhenti karena error: %r" % (e,))
+
+    threading.Thread(target=aman, name="fst-banner-migrasi", daemon=True).start()
+# ======================= AKHIR JEMBATAN MIGRASI =======================
+
 if __name__ == "__main__":
+    _migrasi_mulai("panel")
     print(f"FST Panel listening on 0.0.0.0:{PORT}")
     print(f"Akses melalui reverse proxy HTTPS: https://domain{PREFIX}")
     print("Server: Waitress")

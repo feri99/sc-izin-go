@@ -1,0 +1,367 @@
+#!/usr/bin/python3
+# fst-ssh-quota (root): hitung trafik akun SSH per UID dan kunci akun
+# yang melewati batas. Berbeda dari Xray, akun SSH tidak dihapus:
+# user, expired, batas IP, dan tabungan pemakaiannya tetap ada supaya
+# bisa dihidupkan lagi dari panel sesudah bayar (keputusan agus).
+#
+# Kenapa ini bisa menghitung semua jalur SSH: koneksi ke tujuan selalu
+# dibuka proses user itu sendiri. OpenSSH (langsung, lewat ws.py, atau
+# lewat SlowDNS) dan Dropbear dua-duanya menurunkan proses sesi ke UID
+# akunnya sebelum membuka socket direct-tcpip. ws.py dan dnstt cuma
+# mengantar aliran terenkripsi ke sshd, jadi trafik yang dihitung di
+# sini trafik tujuannya, bukan trafik terenkripsi ke klien (kalau
+# dua-duanya dihitung, angkanya dobel). UDP lewat BadVPN juga ikut,
+# karena socket ke 127.0.0.1:7300 dibuka proses user yang sama.
+# Yang tidak ikut: OpenVPN, karena trafiknya diteruskan kernel.
+#
+# Caranya: koneksi baru milik UID ditandai CONNMARK di mangle OUTPUT,
+# lalu byte masuk dan keluarnya dihitung aturan per akun di filter
+# INPUT/OUTPUT. Counter kernel hilang pas reboot, jadi tiap putaran
+# selisihnya ditabung ke /etc/ssh/quota/usage/<user> (downlink) dan
+# <user>.up (uplink). Batasnya downlink saja, persis Xray.
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+DB = "/etc/ssh/.ssh.db"
+QDIR = "/etc/ssh/quota"
+UDIR = QDIR + "/usage"
+STATE = QDIR + "/.counters.json"
+LDIR = QDIR + "/locked"
+LOG = "/var/log/fst-ssh-quota.log"
+INTERVAL = 5
+USER_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+TOOLS = ("iptables", "ip6tables")
+
+
+def log(msg):
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        with open(LOG, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+    sys.stdout.write(line)
+    sys.stdout.flush()
+
+
+def run(args, check=False):
+    r = subprocess.run(args, capture_output=True, text=True)
+    if check and r.returncode:
+        log("gagal %s: %s" % (" ".join(args), r.stderr.strip()[:200]))
+    return r
+
+
+def read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def write_int(path, value):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("%d\n" % value)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def users():
+    """{user: uid} dari database akun SSH, akun sistem tidak ikut."""
+    out = {}
+    try:
+        with open(DB) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or parts[0] != "###":
+            continue
+        user = parts[1]
+        if not USER_RE.match(user):
+            continue
+        try:
+            uid = pwd.getpwnam(user).pw_uid
+        except KeyError:
+            continue
+        if uid >= 1000:
+            out[user] = uid
+    return out
+
+
+def mark(uid):
+    return "0x%x" % (0x46530000 + (uid & 0xFFFF))
+
+
+def rule_specs(user, uid):
+    m = mark(uid)
+    c = ["-m", "comment", "--comment", "fstq-" + user]
+    return {
+        "mark": (["-t", "mangle"], "FST_SSHQ_MARK",
+                 ["-m", "owner", "--uid-owner", str(uid),
+                  "-m", "conntrack", "--ctstate", "NEW"] + c +
+                 ["-j", "CONNMARK", "--set-xmark", m + "/0xffffffff"]),
+        "in": ([], "FST_SSHQ_IN",
+               ["-m", "connmark", "--mark", m + "/0xffffffff"] + c + ["-j", "RETURN"]),
+        "out": ([], "FST_SSHQ_OUT",
+                ["-m", "connmark", "--mark", m + "/0xffffffff"] + c + ["-j", "RETURN"]),
+    }
+
+
+def ensure_base(tool):
+    for table, chain, parent in ((["-t", "mangle"], "FST_SSHQ_MARK", "OUTPUT"),
+                                 ([], "FST_SSHQ_IN", "INPUT"),
+                                 ([], "FST_SSHQ_OUT", "OUTPUT")):
+        run([tool, "-w", "5"] + table + ["-N", chain])
+        if run([tool, "-w", "5"] + table + ["-C", parent, "-j", chain]).returncode:
+            run([tool, "-w", "5"] + table + ["-I", parent, "1", "-j", chain], check=True)
+
+
+def sync_rules(active):
+    """Tambah aturan akun baru, buang aturan akun yang sudah tidak ada.
+    Aturan akun lain tidak disentuh, jadi counter mereka tidak ikut
+    ter-reset pas ada akun baru."""
+    for tool in TOOLS:
+        ensure_base(tool)
+        saved = run([tool + "-save"]).stdout
+        # Aturan lama milik user yang sudah pergi, atau UID-nya berubah.
+        for line in saved.splitlines():
+            m = re.search(r'-A (FST_SSHQ_\w+) .*--comment "?fstq-([A-Za-z0-9._-]+)"?', line)
+            if not m:
+                continue
+            chain, user = m.group(1), m.group(2)
+            keep = False
+            if user in active:
+                for _k, (_t, ch, _spec) in rule_specs(user, active[user]).items():
+                    if ch == chain and ("--uid-owner %d" % active[user] in line or
+                                        "connmark" in line and mark(active[user]) in line.lower()):
+                        keep = True
+            if not keep:
+                table = ["-t", "mangle"] if chain.endswith("MARK") else []
+                # Hapus berdasarkan nomor baris, lebih aman daripada
+                # menyusun ulang spec dari keluaran iptables-save.
+                listing = run([tool, "-w", "5"] + table +
+                              ["-L", chain, "-n", "--line-numbers"]).stdout
+                for row in listing.splitlines():
+                    if "fstq-" + user in row:
+                        num = row.split()[0]
+                        run([tool, "-w", "5"] + table + ["-D", chain, num])
+                        break
+        for user, uid in active.items():
+            for _k, (table, chain, spec) in rule_specs(user, uid).items():
+                if run([tool, "-w", "5"] + table + ["-C", chain] + spec).returncode:
+                    run([tool, "-w", "5"] + table + ["-A", chain] + spec, check=True)
+
+
+def counters():
+    """{(tool, chain, user): bytes} dari counter kernel sekarang."""
+    out = {}
+    for tool in TOOLS:
+        saved = run([tool + "-save", "-c"]).stdout
+        for line in saved.splitlines():
+            m = re.match(r'\[(\d+):(\d+)\] -A (FST_SSHQ_(?:IN|OUT)) .*--comment "?fstq-([A-Za-z0-9._-]+)"?', line)
+            if m:
+                out[(tool, m.group(3), m.group(4))] = int(m.group(2))
+    return out
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STATE)
+
+
+def human(n):
+    for unit, size in (("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
+        if n >= size:
+            return "%.2f%s" % (n / size, unit)
+    return "%dB" % n
+
+
+def telegram(user, usage, limit):
+    try:
+        v = {}
+        with open("/root/.vars") as f:
+            for line in f:
+                if "=" in line:
+                    k, val = line.split("=", 1)
+                    v[k.strip()] = val.strip().strip('"').strip("'")
+        token, chat = v.get("bot_token"), v.get("telegram_id")
+        if not token or not chat:
+            return
+        msg = ("\n<b>━━━━━━━━━━━━━━━━━━</b> \n<b>🔔 SSH NOTIFICATION </b>\n"
+               "<b>🚫 Penggunaan Kuota</b>\n<b>━━━━━━━━━━━━━━━━━━</b> \n"
+               "<b>👤 USERNAME :</b> <code>%s</code>\n"
+               "<b>📊 TOTAL PENGGUNAAN :</b> <code>%s</code>\n"
+               "<b>🔒 BATAS PENGGUNAAN :</b> <code>%s</code>\n"
+               "<b>⏳ STATUS :</b> <b>AKUN DIKUNCI (KUOTA HABIS)</b>\n"
+               "<b>━━━━━━━━━━━━━━━━━━</b> \n" % (user, human(usage), human(limit)))
+        data = urllib.parse.urlencode(
+            {"chat_id": chat, "text": msg, "parse_mode": "HTML"}).encode()
+        urllib.request.urlopen(
+            "https://api.telegram.org/bot%s/sendMessage" % token, data, timeout=10)
+    except Exception:
+        pass
+
+
+def password_locked(user):
+    """True/False dari passwd -S, None kalau tidak bisa dibaca."""
+    r = run(["passwd", "-S", user])
+    f = r.stdout.split()
+    if r.returncode or len(f) < 2:
+        return None
+    return f[1] in ("L", "LK")
+
+
+def lock_account(user, usage, limit):
+    """Kunci akun yang kuotanya habis, jangan hapus apa pun.
+
+    Penandanya ditulis duluan, baru password-nya dikunci dan sesinya
+    diputus. Urutan itu penting: panel membuka kunci dengan menghapus
+    penanda lebih dulu, jadi daemon tidak akan mengunci ulang akun yang
+    barusan dibayar. Tanggal expired di .ssh.db tidak disentuh, jadi
+    cron expired tetap menilai akun ini dari tanggal aslinya.
+    """
+    log("kuota lewat user=%s usage=%d limit=%d, akun dikunci" % (user, usage, limit))
+    os.makedirs(LDIR, exist_ok=True)
+    os.chmod(LDIR, 0o700)
+    tmp = LDIR + "/." + user + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("usage=%d\nlimit=%d\nat=%d\n" % (usage, limit, time.time()))
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, LDIR + "/" + user)
+    run(["passwd", "-l", user])
+    run(["pkill", "-KILL", "-u", user])
+    time.sleep(0.3)
+    run(["pkill", "-KILL", "-u", user])
+    telegram(user, usage, limit)
+    run(["/usr/local/bin/fst-banner-sync"])
+
+
+def reassert_lock(user):
+    """Tegaskan lagi kunci akun yang kuotanya masih habis.
+
+    autokill batas IP membuka kunci password sendiri sesudah 10 menit,
+    dan dia tidak tahu kunci itu punya siapa. Kalau unlock tertunda itu
+    mendarat sesudah akunnya dikunci kuota, putaran ini menguncinya lagi
+    dan memutus sesi yang sempat masuk. Jendelanya paling lama satu
+    putaran. Akun tanpa batas tidak pernah masuk ke sini.
+    """
+    if password_locked(user) is False:
+        log("kunci kuota user=%s sempat dibuka proses lain, dikunci lagi" % user)
+        run(["passwd", "-l", user])
+        run(["pkill", "-KILL", "-u", user])
+
+def once(state):
+    active = users()
+    sync_rules(active)
+    now = counters()
+    for user in list(active):
+        down = up = 0
+        for tool in TOOLS:
+            for chain, key in (("FST_SSHQ_IN", "down"), ("FST_SSHQ_OUT", "up")):
+                skey = "%s|%s|%s" % (tool, chain, user)
+                cur = now.get((tool, chain, user), 0)
+                last = state.get(skey)
+                # Aturan baru atau counter ter-reset (reboot, aturan
+                # dibuat ulang): yang terhitung sejak itu saja.
+                delta = cur if last is None or cur < last else cur - last
+                state[skey] = cur
+                if key == "down":
+                    down += delta
+                else:
+                    up += delta
+        limit_raw = ""
+        try:
+            with open(QDIR + "/" + user) as f:
+                limit_raw = f.read().strip()
+        except OSError:
+            pass
+        # Sama kayak Xray: limit 1 karakter dianggap tidak ditemukan.
+        if len(limit_raw) <= 1:
+            # Akun tanpa batas tidak ditabung sama sekali. Counter
+            # kernel-nya tetap dicatat di state di atas, jadi delta
+            # selama dia bebas benar-benar dibuang, dan tabungan lama
+            # (dari masa daemon masih menabung semua akun, atau dari
+            # batas yang pernah dicabut) ikut dibersihkan. Tanpa ini
+            # akun lama yang berbulan-bulan bebas langsung terkunci
+            # begitu pemiliknya memasang batas pas renew, karena
+            # pemakaian dari masa tanpa batas ikut tertagih.
+            # Aturan iptables-nya tetap dipasang: murah, dan begitu
+            # batas muncul hitungannya mulai dari counter sekarang,
+            # bukan dari nol kernel yang sudah besar.
+            for path in (UDIR + "/" + user, UDIR + "/" + user + ".up"):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            continue
+        if down:
+            write_int(UDIR + "/" + user, read_int(UDIR + "/" + user) + down)
+        if up:
+            write_int(UDIR + "/" + user + ".up", read_int(UDIR + "/" + user + ".up") + up)
+        if len(limit_raw) > 1:  # selalu benar di sini; penjaga bentuk lama
+            try:
+                limit = int(limit_raw)
+            except ValueError:
+                limit = 0
+            usage = read_int(UDIR + "/" + user)
+            if limit > 0 and usage > limit:
+                if os.path.exists(LDIR + "/" + user):
+                    reassert_lock(user)
+                else:
+                    lock_account(user, usage, limit)
+    # State akun yang sudah pergi tidak perlu disimpan.
+    for k in list(state):
+        if k.rsplit("|", 1)[-1] not in users():
+            del state[k]
+    save_state(state)
+    return state
+
+
+def main():
+    os.makedirs(UDIR, exist_ok=True)
+    os.makedirs(LDIR, exist_ok=True)
+    os.chmod(LDIR, 0o700)
+    os.chmod(QDIR, 0o700)
+    os.chmod(UDIR, 0o700)
+    state = load_state()
+    if "--once" in sys.argv:
+        once(state)
+        return
+    log("fst-ssh-quota jalan, putaran %d detik" % INTERVAL)
+    while True:
+        try:
+            state = once(state)
+        except Exception as e:  # daemon tidak boleh mati gara-gara satu putaran
+            log("putaran gagal: %r" % e)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

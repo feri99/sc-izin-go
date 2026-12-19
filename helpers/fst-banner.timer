@@ -1,0 +1,11 @@
+[Unit]
+Description=Pengaman sinkron banner SSH FST
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=fst-banner.service
+
+[Install]
+WantedBy=timers.target
